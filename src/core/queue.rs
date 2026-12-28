@@ -2,12 +2,14 @@
 //! Play Next insertion, Up Next inspection, and auto-advance on track end.
 
 use crate::core::Track;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Identifies where the current queue originated (matching legacy MioTune's `queueSource`),
 /// so fixed collections (Playlist / Liked / Album) stay faithful while Songs / Live / Podcast /
 /// Artist seamlessly auto-populate YouTube Music Radio / Up Next queues.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum QueueSource {
     #[default]
     Songs,
@@ -26,7 +28,8 @@ impl QueueSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RepeatMode {
     #[default]
     Off,
@@ -68,6 +71,27 @@ pub enum PrevAction {
     PlayTrack(Track),
     /// Nothing to go back to.
     None,
+}
+
+/// Serializable queue snapshot persisted in `session.json` so reopening MioTune
+/// restores the exact active playlist/queue, shuffle order, repeat mode, and cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub order: Vec<usize>,
+    #[serde(default)]
+    pub cursor: Option<usize>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub source: QueueSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_playlist_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -404,6 +428,75 @@ impl QueueState {
             .enumerate()
             .filter_map(|(pos, &idx)| self.tracks.get(idx).cloned().map(|t| (pos, t)))
             .collect()
+    }
+
+    /// Exports a bounded snapshot of the current queue (up to `max_tracks` around cursor)
+    /// for persistence across app restarts.
+    pub fn snapshot_capped(&self, max_tracks: usize) -> QueueSnapshot {
+        let cap = max_tracks.max(1);
+        if self.order.len() <= cap && self.tracks.len() <= cap {
+            return QueueSnapshot {
+                tracks: self.tracks.clone(),
+                order: self.order.clone(),
+                cursor: self.cursor,
+                shuffle: self.shuffle,
+                repeat: self.repeat,
+                source: self.source,
+                active_playlist_id: self.active_playlist_id.clone(),
+            };
+        }
+        // Keep a window centered around the current cursor in playback order
+        let cur = self.cursor.unwrap_or(0).min(self.order.len().saturating_sub(1));
+        let start = cur.saturating_sub(15);
+        let end = (start + cap).min(self.order.len());
+        let mut tracks = Vec::with_capacity(end - start);
+        let mut order = Vec::with_capacity(end - start);
+        for &orig_idx in &self.order[start..end] {
+            if let Some(t) = self.tracks.get(orig_idx) {
+                order.push(tracks.len());
+                tracks.push(t.clone());
+            }
+        }
+        let new_cursor = if tracks.is_empty() {
+            None
+        } else {
+            Some(cur.saturating_sub(start).min(tracks.len() - 1))
+        };
+        QueueSnapshot {
+            tracks,
+            order,
+            cursor: new_cursor,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            source: self.source,
+            active_playlist_id: self.active_playlist_id.clone(),
+        }
+    }
+
+    /// Restores a persisted [`QueueSnapshot`], validating all indices safely.
+    pub fn restore_snapshot(&mut self, snap: QueueSnapshot) {
+        self.tracks = snap.tracks;
+        self.shuffle = snap.shuffle;
+        self.repeat = snap.repeat;
+        self.source = snap.source;
+        self.active_playlist_id = snap.active_playlist_id;
+
+        if self.tracks.is_empty() {
+            self.order.clear();
+            self.cursor = None;
+            return;
+        }
+        let valid_order: Vec<usize> = snap
+            .order
+            .into_iter()
+            .filter(|&i| i < self.tracks.len())
+            .collect();
+        self.order = if valid_order.is_empty() {
+            (0..self.tracks.len()).collect()
+        } else {
+            valid_order
+        };
+        self.cursor = snap.cursor.map(|c| c.min(self.order.len() - 1));
     }
 
     fn rebuild_order(&mut self, anchor_track_idx: Option<usize>) {

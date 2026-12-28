@@ -128,6 +128,8 @@ impl PositionClock {
 type RepaintCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 type TrackEndedCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
+const MAX_STREAM_RECOVERIES: u8 = 2;
+
 enum WorkerCmd {
     CancelForGeneration(u64),
     OpenStream {
@@ -137,6 +139,7 @@ enum WorkerCmd {
         cancel: Arc<StreamCancel>,
         start_pos_secs: f64,
         auto_play: bool,
+        recovery_attempt: u8,
     },
     OpenCachedFile {
         generation: u64,
@@ -228,8 +231,10 @@ impl AudioEngine {
             control: Arc::clone(&control),
             clock: Arc::clone(&clock),
             meta: Arc::clone(&meta),
+            active_cancel: Arc::clone(&active_cancel),
             repaint_cb: Arc::clone(&repaint_cb),
             on_ended_cb: Arc::clone(&on_ended_cb),
+            cmd_tx: cmd_tx.clone(),
             cmd_rx,
         };
 
@@ -288,10 +293,48 @@ impl AudioEngine {
     /// Starts streaming and playing `track` using an explicit `quality` (e.g. Podcast auto-Low
     /// bitrate while restoring the user's preferred bitrate for normal music tracks).
     pub fn play_track_with_bitrate(&self, track: Track, quality: BitrateQuality) {
+        self.play_track_at(track, quality, 0.0, true);
+    }
+
+    /// Starts streaming `track` at a specific `start_pos_secs` (used when resuming a persisted session).
+    pub fn play_track_at(
+        &self,
+        track: Track,
+        quality: BitrateQuality,
+        start_pos_secs: f64,
+        auto_play: bool,
+    ) {
         if let Ok(mut m) = self.meta.lock() {
             m.bitrate = quality;
         }
-        self.start_track_load(track, quality, 0.0, true);
+        self.start_track_load(track, quality, start_pos_secs.max(0.0), auto_play);
+    }
+
+    /// Restores UI & Overlay display state for a saved session track in `Paused` state without
+    /// hitting the network until the user actually clicks Play.
+    pub fn restore_paused_state(
+        &self,
+        track: Track,
+        position_secs: f64,
+        bitrate: BitrateQuality,
+    ) {
+        let dur = track.duration_secs.max(0) as f64;
+        let clamped_pos = if dur > 0.0 {
+            position_secs.clamp(0.0, dur)
+        } else {
+            position_secs.max(0.0)
+        };
+        self.control.is_playing.store(false, Ordering::Release);
+        self.clock.set_base(clamped_pos, &self.control);
+        if let Ok(mut m) = self.meta.lock() {
+            m.status = PlaybackStatus::Paused;
+            m.track = Some(track);
+            m.duration_secs = dur;
+            m.bitrate = bitrate;
+            m.is_seekable = dur > 0.0;
+            m.stream_label = "Paused • Press Play to resume".to_string();
+        }
+        notify_repaint(&self.repaint_cb);
     }
 
     pub fn play(&self) {
@@ -536,6 +579,7 @@ impl AudioEngine {
                         cancel,
                         start_pos_secs,
                         auto_play,
+                        recovery_attempt: 0,
                     });
                 }
                 Err(err) => {
@@ -571,13 +615,18 @@ struct WorkerContext {
     control: Arc<OutputControl>,
     clock: Arc<PositionClock>,
     meta: Arc<Mutex<SharedMeta>>,
+    active_cancel: Arc<Mutex<Option<Arc<StreamCancel>>>>,
     repaint_cb: RepaintCallbackSlot,
     on_ended_cb: TrackEndedCallbackSlot,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
     cmd_rx: mpsc::Receiver<WorkerCmd>,
 }
 
 struct ActiveTrack {
     generation: u64,
+    track: Track,
+    quality: BitrateQuality,
+    recovery_attempt: u8,
     decoder: AudioDecoderSession,
     resampler: StreamingResampler,
     decoded_stereo: Vec<f32>,
@@ -783,15 +832,33 @@ impl WorkerContext {
                         active = None;
                     }
                     Err(err) => {
+                        let was_playing = tr.desired_playing;
+                        let resume_pos = self.clock.current_secs(&self.control);
+                        let failed_gen = tr.generation;
+                        let failed_track = tr.track.clone();
+                        let failed_quality = tr.quality;
+                        let next_attempt = tr.recovery_attempt.saturating_add(1);
                         tr.desired_playing = false;
                         self.control.is_playing.store(false, Ordering::Release);
-                        if tr.generation == self.generation.load(Ordering::Acquire) {
-                            if let Ok(mut m) = self.meta.lock() {
-                                m.status = PlaybackStatus::Error(err.to_string());
-                            }
-                            notify_repaint(&self.repaint_cb);
-                        }
                         active = None;
+
+                        if failed_gen == self.generation.load(Ordering::Acquire) {
+                            if next_attempt <= MAX_STREAM_RECOVERIES {
+                                self.spawn_stream_recovery(
+                                    failed_gen,
+                                    failed_track,
+                                    failed_quality,
+                                    resume_pos,
+                                    was_playing,
+                                    next_attempt,
+                                );
+                            } else {
+                                if let Ok(mut m) = self.meta.lock() {
+                                    m.status = PlaybackStatus::Error(err.to_string());
+                                }
+                                notify_repaint(&self.repaint_cb);
+                            }
+                        }
                     }
                 }
             }
@@ -950,9 +1017,10 @@ impl WorkerContext {
                     "audio/mpeg" => "MP3",
                     _ => "AAC",
                 };
+                let track_val = *track;
                 if let Ok(mut m) = self.meta.lock() {
                     m.status = status;
-                    m.track = Some(*track);
+                    m.track = Some(track_val.clone());
                     m.duration_secs = duration_secs;
                     m.is_seekable = is_seekable;
                     m.stream_label = format!("CACHED • {codec_tag}");
@@ -965,6 +1033,9 @@ impl WorkerContext {
 
                 *active = Some(ActiveTrack {
                     generation,
+                    track: track_val,
+                    quality,
+                    recovery_attempt: 0,
                     decoder,
                     resampler,
                     decoded_stereo: Vec::with_capacity(4096),
@@ -988,6 +1059,7 @@ impl WorkerContext {
                 cancel,
                 start_pos_secs,
                 auto_play,
+                recovery_attempt,
             } => {
                 if generation != self.generation.load(Ordering::Acquire) || cancel.is_cancelled() {
                     return;
@@ -1162,9 +1234,10 @@ impl WorkerContext {
                     );
                 }
 
+                let track_val = selection.track;
                 if let Ok(mut m) = self.meta.lock() {
                     m.status = status;
-                    m.track = Some(selection.track);
+                    m.track = Some(track_val.clone());
                     m.duration_secs = duration_secs;
                     m.is_seekable = is_seekable;
                     m.stream_label = format!(
@@ -1181,6 +1254,9 @@ impl WorkerContext {
 
                 *active = Some(ActiveTrack {
                     generation,
+                    track: track_val,
+                    quality,
+                    recovery_attempt,
                     decoder,
                     resampler,
                     decoded_stereo: Vec::with_capacity(4096),
@@ -1315,12 +1391,103 @@ impl WorkerContext {
                 *active = None;
             }
             Err(_) => {
-                // Keep playing gracefully if seek failed on an unusual container
-                if was_playing && output.is_some() {
+                // On YouTube fragmented MP4 (`isomp4: no atom pending read`) or expired HTTP 403
+                // during seek, transparently re-open a fresh stream and seek to `target_secs`!
+                let failed_track = tr.track.clone();
+                let failed_quality = tr.quality;
+                let next_attempt = tr.recovery_attempt.saturating_add(1);
+                if next_attempt <= MAX_STREAM_RECOVERIES {
+                    *active = None;
+                    self.spawn_stream_recovery(
+                        generation,
+                        failed_track,
+                        failed_quality,
+                        target_secs,
+                        was_playing,
+                        next_attempt,
+                    );
+                } else if was_playing && output.is_some() {
                     self.control.is_playing.store(true, Ordering::Release);
                 }
             }
         }
+    }
+
+    /// Re-resolves a fresh YouTube audio stream URL and re-opens the decoder at `resume_pos`,
+    /// recovering seamlessly from mid-stream HTTP 403 expiration or Symphonia `isomp4` atom errors.
+    fn spawn_stream_recovery(
+        &self,
+        generation: u64,
+        track: Track,
+        quality: BitrateQuality,
+        resume_pos: f64,
+        auto_play: bool,
+        recovery_attempt: u8,
+    ) {
+        let cancel = StreamCancel::new();
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = Some(Arc::clone(&cancel));
+        }
+
+        if let Ok(mut m) = self.meta.lock() {
+            m.status = PlaybackStatus::Loading;
+            m.stream_label = "Recovering stream...".to_string();
+        }
+        notify_repaint(&self.repaint_cb);
+
+        let provider = Arc::clone(&self.provider);
+        let generation_ref = Arc::clone(&self.generation);
+        let meta_ref = Arc::clone(&self.meta);
+        let repaint_ref = Arc::clone(&self.repaint_cb);
+        let cmd_tx = self.cmd_tx.clone();
+        let video_id = track.id.clone();
+
+        self.rt.spawn(async move {
+            let resolved = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled() => return,
+                res = provider.get_audio_stream(&video_id, quality) => res,
+            };
+
+            if generation_ref.load(Ordering::Acquire) != generation || cancel.is_cancelled() {
+                return;
+            }
+
+            match resolved {
+                Ok(mut selection) => {
+                    if selection.track.thumbnail.is_empty() {
+                        selection.track.thumbnail = track.thumbnail;
+                    }
+                    if selection.track.duration_secs <= 0 && track.duration_secs > 0 {
+                        selection.track.duration_secs = track.duration_secs;
+                    }
+                    if selection.track.artist == "Unknown Artist" && !track.artist.is_empty() {
+                        selection.track.artist = track.artist;
+                    }
+                    if selection.track.media_type.is_none() {
+                        selection.track.media_type = track.media_type;
+                    }
+                    let _ = cmd_tx.send(WorkerCmd::OpenStream {
+                        generation,
+                        selection: Box::new(selection),
+                        quality,
+                        cancel,
+                        start_pos_secs: resume_pos.max(0.0),
+                        auto_play,
+                        recovery_attempt,
+                    });
+                }
+                Err(err) => {
+                    if generation_ref.load(Ordering::Acquire) == generation {
+                        if let Ok(mut m) = meta_ref.lock() {
+                            m.status = PlaybackStatus::Error(err.to_string());
+                            m.stream_label.clear();
+                        }
+                        notify_repaint(&repaint_ref);
+                    }
+                }
+            }
+        });
     }
 
     /// Detects WASAPI endpoint errors, Windows default device switches (e.g. Bluetooth <-> Speakers),

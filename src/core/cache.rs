@@ -237,6 +237,12 @@ impl RollingCache {
         }
         let cache = Arc::clone(self);
         rt.spawn(async move {
+            // Wait briefly so we don't fire a competing Range connection against YouTube CDN
+            // right during initial playback startup or rapid seeking (avoids HTTP 403 throttling).
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if cache.cached_audio_file(&video_id, quality).is_some() {
+                return;
+            }
             let _ = cache
                 .start_progressive(
                     &video_id,

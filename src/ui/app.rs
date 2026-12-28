@@ -30,7 +30,7 @@ use crate::core::importer::{
 use crate::core::queue::{PrevAction, QueueSource, QueueState, RepeatMode};
 use crate::core::spotify::ImportProgressEvent;
 use crate::core::storage::{
-    LocalStore, SavedPlaylist, WindowState, default_cache_dir, default_data_dir,
+    LocalStore, PlaybackSession, SavedPlaylist, WindowState, default_cache_dir, default_data_dir,
     normalize_and_validate_shortcut, sanitize_cache_limit_mb,
 };
 use crate::core::updater::{
@@ -352,12 +352,15 @@ pub struct MioTuneApp {
     piped_save_tx: mpsc::Sender<Result<String, String>>,
     piped_save_rx: mpsc::Receiver<Result<String, String>>,
 
-    // Player UI interaction state
+    // Player UI interaction & session persistence state
     dragging_seek_secs: Option<f64>,
     last_nonzero_volume: f32,
     volume_slider_hovered: bool,
     pending_volume_wheel_pct: f32,
     volume_tooltip_until: Option<Instant>,
+    pending_resume_track: Option<(Track, f64)>,
+    last_session_save: Instant,
+    session_dirty: bool,
 }
 
 impl MioTuneApp {
@@ -524,6 +527,28 @@ impl MioTuneApp {
             restore_saved_view(saved_last_view.as_deref(), &playlists);
         let initial_view_key = persistable_view_key(&initial_view);
 
+        let saved_session = store.load_session();
+        let initial_volume = saved_session
+            .as_ref()
+            .map(|s| s.volume.clamp(0.0, 1.0))
+            .unwrap_or(0.8);
+        audio.set_volume(initial_volume);
+
+        let mut initial_queue = QueueState::new();
+        let mut initial_recent_played_ids = VecDeque::new();
+        let mut pending_resume_track: Option<(Track, f64)> = None;
+        if let Some(sess) = saved_session {
+            initial_queue.restore_snapshot(sess.queue);
+            for id in sess.recent_played_ids.into_iter().take(RECENT_PLAYED_IDS_CAP) {
+                initial_recent_played_ids.push_back(id);
+            }
+            if let Some(track) = sess.track {
+                let effective_q = resolve_effective_bitrate(user_bitrate_pref, &track);
+                audio.restore_paused_state(track.clone(), sess.position_secs, effective_q);
+                pending_resume_track = Some((track, sess.position_secs));
+            }
+        }
+
         let mut app = Self {
             rt,
             provider,
@@ -553,8 +578,8 @@ impl MioTuneApp {
             ui_state_dirty_since: None,
             view: initial_view,
             nav_history: Vec::new(),
-            queue: QueueState::new(),
-            recent_played_ids: VecDeque::new(),
+            queue: initial_queue,
+            recent_played_ids: initial_recent_played_ids,
             consecutive_autoplay_errors: 0,
             last_error_track_id: None,
             last_play_was_autoplay: false,
@@ -663,10 +688,17 @@ impl MioTuneApp {
             piped_save_tx,
             piped_save_rx,
             dragging_seek_secs: None,
-            last_nonzero_volume: 0.8,
+            last_nonzero_volume: if initial_volume > 0.01 {
+                initial_volume
+            } else {
+                0.8
+            },
             volume_slider_hovered: false,
             pending_volume_wheel_pct: 0.0,
             volume_tooltip_until: None,
+            pending_resume_track,
+            last_session_save: Instant::now(),
+            session_dirty: false,
         };
 
         // Load real-time YouTube Music Home curated playlists, Trending & Recommended on startup
@@ -1239,6 +1271,8 @@ impl MioTuneApp {
     }
 
     fn start_playing_track(&mut self, track: Track, from_autoplay: bool, ctx: &egui::Context) {
+        self.pending_resume_track = None;
+        self.session_dirty = true;
         self.scan_cjk_text(&track.title, ctx);
         self.scan_cjk_text(&track.artist, ctx);
         self.dragging_seek_secs = None;
@@ -1831,6 +1865,70 @@ impl MioTuneApp {
         }
     }
 
+    fn toggle_play_pause_or_resume(&mut self, ctx: &egui::Context) {
+        if let Some((track, pos)) = self.pending_resume_track.take() {
+            self.scan_cjk_text(&track.title, ctx);
+            self.scan_cjk_text(&track.artist, ctx);
+            self.dragging_seek_secs = None;
+            let effective_quality = resolve_effective_bitrate(self.user_bitrate_pref, &track);
+            self.audio
+                .play_track_at(track.clone(), effective_quality, pos, true);
+            self.populate_up_next_if_needed(&track, ctx);
+            self.last_overlay_fp = None;
+            self.session_dirty = true;
+            return;
+        }
+        let snap = self.audio.snapshot();
+        if snap.track.is_some() {
+            self.audio.toggle_play_pause();
+            self.session_dirty = true;
+        } else if let Some(first) = self.queue.current_track().cloned() {
+            self.start_playing_track(first, false, ctx);
+        }
+    }
+
+    fn seek_or_update_resume(&mut self, target_secs: f64) {
+        self.dragging_seek_secs = None;
+        if let Some((ref track, ref mut pos)) = self.pending_resume_track {
+            *pos = target_secs.max(0.0);
+            let effective_quality = resolve_effective_bitrate(self.user_bitrate_pref, track);
+            self.audio
+                .restore_paused_state(track.clone(), *pos, effective_quality);
+        } else {
+            self.audio.seek(target_secs);
+        }
+        self.last_overlay_fp = None;
+        self.session_dirty = true;
+    }
+
+    fn save_playback_session(&mut self, synchronous: bool) {
+        let snap = self.audio.snapshot();
+        let (track, position_secs) = if let Some((ref t, pos)) = self.pending_resume_track {
+            (Some(t.clone()), pos)
+        } else {
+            (snap.track.clone(), snap.position_secs)
+        };
+        let session = PlaybackSession {
+            track,
+            position_secs,
+            volume: snap.volume.clamp(0.0, 1.0),
+            queue: self.queue.snapshot_capped(100),
+            recent_played_ids: self.recent_played_ids.iter().cloned().collect(),
+        };
+        self.last_session_save = Instant::now();
+        self.session_dirty = false;
+
+        let store = Arc::clone(&self.store);
+        let persist = move || {
+            let _ = store.save_session(&session);
+        };
+        if synchronous {
+            persist();
+        } else {
+            self.rt.spawn_blocking(persist);
+        }
+    }
+
     fn hide_to_tray(
         &mut self,
         ctx: &egui::Context,
@@ -1838,6 +1936,7 @@ impl MioTuneApp {
         clear_overlay_session: bool,
     ) {
         self.flush_window_and_view_state(false);
+        self.save_playback_session(false);
         self.window_visible = false;
         self.overlay_typing_active = false;
         self.hide_suggestions();
@@ -1884,12 +1983,7 @@ impl MioTuneApp {
         for ev in events {
             match ev {
                 PlatformEvent::TogglePlayPause => {
-                    let snap = self.audio.snapshot();
-                    if snap.track.is_some() {
-                        self.audio.toggle_play_pause();
-                    } else if let Some(first) = self.queue.current_track().cloned() {
-                        self.start_playing_track(first, false, ctx);
-                    }
+                    self.toggle_play_pause_or_resume(ctx);
                 }
                 PlatformEvent::NextTrack => {
                     self.play_next_track(false, ctx);
@@ -1899,16 +1993,16 @@ impl MioTuneApp {
                     self.play_prev_track(pos, ctx);
                 }
                 PlatformEvent::StopPlayback => {
+                    self.pending_resume_track = None;
                     self.dragging_seek_secs = None;
                     self.audio.stop();
+                    self.session_dirty = true;
                 }
                 PlatformEvent::TrackEnded => {
                     self.play_next_track(true, ctx);
                 }
                 PlatformEvent::Seek(secs) => {
-                    self.dragging_seek_secs = None;
-                    self.audio.seek(secs);
-                    self.last_overlay_fp = None;
+                    self.seek_or_update_resume(secs);
                 }
                 PlatformEvent::SetVolume(v) => {
                     let clamped = v.clamp(0.0, 1.0);
@@ -1917,14 +2011,17 @@ impl MioTuneApp {
                     }
                     self.audio.set_volume(clamped);
                     self.last_overlay_fp = None;
+                    self.session_dirty = true;
                 }
                 PlatformEvent::ToggleShuffle => {
                     self.queue.toggle_shuffle();
                     self.last_overlay_fp = None;
+                    self.session_dirty = true;
                 }
                 PlatformEvent::CycleRepeat => {
                     self.queue.cycle_repeat();
                     self.last_overlay_fp = None;
+                    self.session_dirty = true;
                 }
                 PlatformEvent::PlayPlaylist(id) => {
                     if id == LIKED_PLAYLIST_ID {
@@ -1975,6 +2072,7 @@ impl MioTuneApp {
                 }
                 PlatformEvent::Quit => {
                     self.flush_window_and_view_state(true);
+                    self.save_playback_session(true);
                     self.quitting = true;
                     self.audio.stop();
                     self.overlay.destroy();
@@ -5695,16 +5793,18 @@ impl MioTuneApp {
             .unwrap_or(snap.position_secs)
             .clamp(0.0, duration.max(0.0));
 
-        // 1. Thin Full-Width Seek Bar pinned flush on the very top edge (`3px` -> `5px` hover/drag)
+        // 1. Thin Full-Width Seek Bar pinned along the top edge (`3px` -> `5px` hover/drag)
+        // Knob is painted on the Foreground overlay layer so Panel::bottom NEVER clips its top half!
         let seek_w = ui.available_width();
         let (seek_hit_rect, seek_resp) =
-            ui.allocate_exact_size(vec2(seek_w, 10.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(seek_w, 12.0), Sense::click_and_drag());
         let can_seek = has_track && duration > 0.0 && (snap.is_seekable || is_loading);
         let seek_active = can_seek && (seek_resp.hovered() || seek_resp.dragged());
 
         let track_h = if seek_active { 5.0 } else { 3.0 };
+        let track_y = seek_hit_rect.min.y + 3.0;
         let track_rect = egui::Rect::from_min_size(
-            pos2(seek_hit_rect.min.x, seek_hit_rect.min.y),
+            pos2(seek_hit_rect.min.x, track_y),
             vec2(seek_w, track_h),
         );
         ui.painter()
@@ -5726,9 +5826,20 @@ impl MioTuneApp {
 
         if seek_active {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            let knob_x = (track_rect.min.x + fill_w).clamp(track_rect.min.x + 6.0, track_rect.max.x - 6.0);
-            ui.painter()
-                .circle_filled(pos2(knob_x, track_rect.center().y), 6.0, ACCENT_RED);
+            let knob_r = if seek_resp.dragged() { 7.5 } else { 6.5 };
+            let knob_x = (track_rect.min.x + fill_w)
+                .clamp(track_rect.min.x + knob_r, track_rect.max.x - knob_r);
+            let knob_center = pos2(knob_x, track_rect.center().y);
+            let knob_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.make_persistent_id("seek_knob_overlay"),
+            ));
+            knob_painter.circle_filled(
+                knob_center,
+                knob_r + 1.5,
+                Color32::from_black_alpha(110),
+            );
+            knob_painter.circle_filled(knob_center, knob_r, ACCENT_RED);
 
             if let Some(pointer) = seek_resp.interact_pointer_pos().or(seek_resp.hover_pos()) {
                 let p_frac = ((pointer.x - seek_hit_rect.min.x) / seek_w.max(1.0)).clamp(0.0, 1.0);
@@ -5763,17 +5874,14 @@ impl MioTuneApp {
                 if seek_resp.dragged() {
                     self.dragging_seek_secs = Some(target);
                 } else if seek_resp.clicked() {
-                    self.dragging_seek_secs = None;
-                    self.audio.seek(target);
-                    self.last_overlay_fp = None;
+                    self.seek_or_update_resume(target);
                 }
             }
         }
         if seek_resp.drag_stopped()
             && let Some(target) = self.dragging_seek_secs.take()
         {
-            self.audio.seek(target);
-            self.last_overlay_fp = None;
+            self.seek_or_update_resume(target);
         }
 
         // Optional status strip for error / WASAPI device hot-swap recovery
@@ -5957,7 +6065,7 @@ impl MioTuneApp {
                         && has_track
                         && !is_loading
                     {
-                        self.audio.toggle_play_pause();
+                        self.toggle_play_pause_or_resume(&ctx);
                     }
 
                     // Prev (cx - 42)
@@ -6166,6 +6274,7 @@ impl MioTuneApp {
                             self.last_nonzero_volume = new_vol;
                         }
                         self.audio.set_volume(new_vol);
+                        self.session_dirty = true;
                         self.volume_tooltip_until =
                             Some(Instant::now() + Duration::from_millis(900));
                         ctx.request_repaint();
@@ -6181,6 +6290,7 @@ impl MioTuneApp {
                             self.last_nonzero_volume = new_vol;
                         }
                         self.audio.set_volume(new_vol);
+                        self.session_dirty = true;
                     }
                     let show_vol_tip = vol_resp.hovered()
                         || vol_resp.dragged()
@@ -6523,6 +6633,15 @@ impl eframe::App for MioTuneApp {
             self.play_next_track(true, ctx);
         }
 
+        // Periodic session auto-save (every 15s while playing, or 2s after volume/queue/seek change)
+        let should_save_session = (self.session_dirty
+            && self.last_session_save.elapsed() >= Duration::from_secs(2))
+            || (matches!(snap.status, PlaybackStatus::Playing)
+                && self.last_session_save.elapsed() >= Duration::from_secs(15));
+        if should_save_session {
+            self.save_playback_session(false);
+        }
+
         self.sync_overlay(&snap);
     }
 
@@ -6536,7 +6655,7 @@ impl eframe::App for MioTuneApp {
         }
         if !ctx.egui_wants_keyboard_input() {
             if snap.track.is_some() && ctx.input(|i| i.key_pressed(Key::Space)) {
-                self.audio.toggle_play_pause();
+                self.toggle_play_pause_or_resume(&ctx);
             }
             if ctx.input(|i| i.key_pressed(Key::M) && i.modifiers == Modifiers::NONE) {
                 if snap.volume <= 0.005 {
@@ -6546,6 +6665,7 @@ impl eframe::App for MioTuneApp {
                     self.last_nonzero_volume = snap.volume.max(0.25);
                     self.audio.set_volume(0.0);
                 }
+                self.session_dirty = true;
             }
         }
 
@@ -6649,6 +6769,7 @@ impl eframe::App for MioTuneApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_window_and_view_state(true);
+        self.save_playback_session(true);
         self.audio.stop();
         self.overlay.destroy();
     }

@@ -1,4 +1,5 @@
 use crate::audio::EqConfig;
+use crate::core::queue::QueueSnapshot;
 use crate::core::{BitrateQuality, CoreError, Track};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -115,6 +116,39 @@ impl Default for AppSettings {
             window: None,
             last_view: None,
             show_queue_drawer: false,
+        }
+    }
+}
+
+fn default_session_volume() -> f32 {
+    0.8
+}
+
+/// Persisted playback session (`session.json`) so reopening MioTune resumes the exact track,
+/// timestamp (paused), volume, playlist/queue order, and recently-played deduplication history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default = "default_session_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub queue: QueueSnapshot,
+    #[serde(default)]
+    pub recent_played_ids: Vec<String>,
+}
+
+impl Default for PlaybackSession {
+    fn default() -> Self {
+        Self {
+            track: None,
+            position_secs: 0.0,
+            volume: default_session_volume(),
+            queue: QueueSnapshot::default(),
+            recent_played_ids: Vec::new(),
         }
     }
 }
@@ -304,6 +338,36 @@ impl LocalStore {
 
     fn settings_path(&self) -> PathBuf {
         self.dir.join("settings.json")
+    }
+
+    fn session_path(&self) -> PathBuf {
+        self.dir.join("session.json")
+    }
+
+    pub fn load_session(&self) -> Option<PlaybackSession> {
+        let Ok(_guard) = self.lock.lock() else {
+            return None;
+        };
+        let mut sess = fs::read_to_string(self.session_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<PlaybackSession>(&s).ok())?;
+        if !sess.position_secs.is_finite() || sess.position_secs < 0.0 {
+            sess.position_secs = 0.0;
+        }
+        if !sess.volume.is_finite() {
+            sess.volume = default_session_volume();
+        } else {
+            sess.volume = sess.volume.clamp(0.0, 1.0);
+        }
+        Some(sess)
+    }
+
+    pub fn save_session(&self, session: &PlaybackSession) -> Result<(), CoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.write_json_unlocked(&self.session_path(), session)
     }
 
     pub fn load_app_settings(&self) -> AppSettings {

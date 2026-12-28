@@ -402,6 +402,50 @@ fn rolling_cache_updates_limit_and_detects_cached_audio_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn playback_session_and_queue_snapshot_roundtrip_preserves_track_time_volume_and_playlist() {
+    use miotune_windows::core::queue::{QueueSource, RepeatMode};
+    use miotune_windows::core::storage::PlaybackSession;
+
+    let dir = temp_test_dir("session_roundtrip");
+    let store = LocalStore::new(dir.clone());
+    assert!(store.load_session().is_none());
+
+    let tracks = vec![
+        make_track("a1", None),
+        make_track("a2", None),
+        make_track("a3", None),
+    ];
+    let mut q = QueueState::with_seed(99);
+    q.set_source(QueueSource::Playlist);
+    q.set_queue(tracks.clone(), 1, Some("pl_fav".to_string()));
+    q.cycle_repeat(); // RepeatMode::All
+
+    let session = PlaybackSession {
+        track: Some(tracks[1].clone()),
+        position_secs: 94.5,
+        volume: 0.42,
+        queue: q.snapshot_capped(100),
+        recent_played_ids: vec!["a1".to_string(), "a2".to_string()],
+    };
+    store.save_session(&session).unwrap();
+
+    let loaded = store.load_session().expect("session should reload");
+    assert_eq!(loaded.track.as_ref().map(|t| t.id.as_str()), Some("a2"));
+    assert!((loaded.position_secs - 94.5).abs() < 1e-6);
+    assert!((loaded.volume - 0.42).abs() < 1e-6);
+    assert_eq!(loaded.recent_played_ids, vec!["a1", "a2"]);
+
+    let mut q2 = QueueState::new();
+    q2.restore_snapshot(loaded.queue);
+    assert_eq!(q2.active_playlist_id(), Some("pl_fav"));
+    assert_eq!(q2.source(), QueueSource::Playlist);
+    assert_eq!(q2.repeat_mode(), RepeatMode::All);
+    assert_eq!(q2.current_track().map(|t| t.id.as_str()), Some("a2"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 #[ignore = "live network check"]
 async fn live_ytm_home_catalog_returns_shelves_and_trending() {
