@@ -30,7 +30,7 @@ use crate::core::importer::{
 use crate::core::queue::{PrevAction, QueueSource, QueueState, RepeatMode};
 use crate::core::spotify::ImportProgressEvent;
 use crate::core::storage::{
-    LocalStore, SavedPlaylist, default_cache_dir, default_data_dir,
+    LocalStore, SavedPlaylist, WindowState, default_cache_dir, default_data_dir,
     normalize_and_validate_shortcut, sanitize_cache_limit_mb,
 };
 use crate::core::updater::{
@@ -131,6 +131,12 @@ struct RemotePlaylistCompleted {
     result: Result<ImportedPlaylist, String>,
 }
 
+struct QuickPlayCompleted {
+    generation: u64,
+    source: QueueSource,
+    tracks: Vec<Track>,
+}
+
 enum RadioRequestKind {
     StartFromTrack(Track),
     StartFromPlaylist,
@@ -210,6 +216,11 @@ pub struct MioTuneApp {
     quitting: bool,
     last_overlay_fp: Option<OverlaySyncFingerprint>,
     last_overlay_pos_sync: Instant,
+    tracked_window_state: Option<WindowState>,
+    persisted_window_state: Option<WindowState>,
+    persisted_view_key: Option<String>,
+    persisted_queue_drawer: bool,
+    ui_state_dirty_since: Option<Instant>,
 
     // Navigation & library state
     view: ActiveView,
@@ -258,8 +269,13 @@ pub struct MioTuneApp {
     // Async feeds (Home Catalog / Curated Shelves / Trending, Live, Podcast)
     home_shelves: Vec<HomeShelf>,
     shelf_scroll_offsets: HashMap<String, f32>,
+    scroll_home_to_top: bool,
     home_catalog_tx: mpsc::Sender<HomeCatalog>,
     home_catalog_rx: mpsc::Receiver<HomeCatalog>,
+    quick_play_loading_card_id: Option<String>,
+    quick_play_generation: u64,
+    quick_play_tx: mpsc::Sender<QuickPlayCompleted>,
+    quick_play_rx: mpsc::Receiver<QuickPlayCompleted>,
     trending_tracks: Vec<Track>,
     trending_loaded: bool,
     trending_loading: bool,
@@ -434,7 +450,9 @@ impl MioTuneApp {
         // NOTE: Do NOT call overlay.start() eagerly at startup; OverlayController initializes
         // Direct2D/DirectWrite/WIC lazily on first toggle (saves ~25-30 MB startup RAM!).
 
-        let thumbs = ThumbnailCache::new(rt.handle().clone());
+        // Cap GPU thumbnail LRU to 50 entries (~2-3 screens of covers; off-screen cards are skipped
+        // via `is_rect_visible`, cutting Home GPU/RAM usage without any flicker).
+        let thumbs = ThumbnailCache::with_capacity(rt.handle().clone(), 50);
         let liked = store.list_liked();
         let liked_ids: HashSet<String> = liked.iter().map(|t| t.id.clone()).collect();
         let playlists = store.list_playlists();
@@ -481,6 +499,7 @@ impl MioTuneApp {
         let (suggest_tx, suggest_rx) = mpsc::channel();
         let (recommended_tx, recommended_rx) = mpsc::channel();
         let (home_catalog_tx, home_catalog_rx) = mpsc::channel();
+        let (quick_play_tx, quick_play_rx) = mpsc::channel();
         let (feed_tx, feed_rx) = mpsc::channel();
         let (remote_playlist_tx, remote_playlist_rx) = mpsc::channel();
         let (artist_tx, artist_rx) = mpsc::channel();
@@ -494,6 +513,13 @@ impl MioTuneApp {
         let (import_done_tx, import_done_rx) = mpsc::channel();
         let (csv_pick_tx, csv_pick_rx) = mpsc::channel();
         let (piped_save_tx, piped_save_rx) = mpsc::channel();
+
+        let saved_window_state = saved_settings.window.clone();
+        let saved_last_view = saved_settings.last_view.clone();
+        let saved_queue_drawer = saved_settings.show_queue_drawer;
+        let (initial_view, initial_search_mode) =
+            restore_saved_view(saved_last_view.as_deref(), &playlists);
+        let initial_view_key = persistable_view_key(&initial_view);
 
         let mut app = Self {
             rt,
@@ -517,14 +543,19 @@ impl MioTuneApp {
             quitting: false,
             last_overlay_fp: None,
             last_overlay_pos_sync: Instant::now() - Duration::from_secs(5),
-            view: ActiveView::Home,
+            tracked_window_state: saved_window_state.clone(),
+            persisted_window_state: saved_window_state,
+            persisted_view_key: initial_view_key,
+            persisted_queue_drawer: saved_queue_drawer,
+            ui_state_dirty_since: None,
+            view: initial_view,
             nav_history: Vec::new(),
             queue: QueueState::new(),
             recent_played_ids: VecDeque::new(),
             consecutive_autoplay_errors: 0,
             last_error_track_id: None,
             last_play_was_autoplay: false,
-            show_queue_drawer: false,
+            show_queue_drawer: saved_queue_drawer,
             liked,
             liked_ids,
             playlists,
@@ -541,7 +572,7 @@ impl MioTuneApp {
             playlist_feedback: None,
             search_query: String::new(),
             last_submitted_query: String::new(),
-            search_mode: SearchMode::Songs,
+            search_mode: initial_search_mode,
             search_generation: 0,
             search_loading: false,
             search_error: None,
@@ -559,8 +590,13 @@ impl MioTuneApp {
             search_rx,
             home_shelves: Vec::new(),
             shelf_scroll_offsets: HashMap::new(),
+            scroll_home_to_top: false,
             home_catalog_tx,
             home_catalog_rx,
+            quick_play_loading_card_id: None,
+            quick_play_generation: 0,
+            quick_play_tx,
+            quick_play_rx,
             trending_tracks: Vec::new(),
             trending_loaded: false,
             trending_loading: false,
@@ -632,6 +668,11 @@ impl MioTuneApp {
         // Load real-time YouTube Music Home curated playlists, Trending & Recommended on startup
         app.request_home_catalog(&cc.egui_ctx);
         app.request_home_recommended(&cc.egui_ctx);
+        match app.view {
+            ActiveView::Live => app.request_feed(FeedKind::Live, &cc.egui_ctx),
+            ActiveView::Podcast => app.request_feed(FeedKind::Podcast, &cc.egui_ctx),
+            _ => {}
+        }
 
         // Silent background update check (3s after launch, never slows startup)
         {
@@ -798,6 +839,46 @@ impl MioTuneApp {
         self.rt.spawn(async move {
             let catalog = provider.innertube.get_home_catalog().await;
             let _ = tx.send(catalog);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn quick_play_home_card(&mut self, card: HomePlaylistCard, ctx: &egui::Context) {
+        let id = card.id.trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        self.quick_play_generation = self.quick_play_generation.wrapping_add(1);
+        let generation = self.quick_play_generation;
+        self.quick_play_loading_card_id = Some(id.clone());
+
+        let provider = Arc::clone(&self.provider);
+        let is_album = card.is_album;
+        let tx = self.quick_play_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.rt.spawn(async move {
+            let (source, tracks) = if is_album {
+                let tracks = provider
+                    .innertube
+                    .get_album_page(&id)
+                    .await
+                    .map(|p| p.tracks)
+                    .unwrap_or_default();
+                (QueueSource::Album, tracks)
+            } else {
+                let tracks = provider
+                    .get_playlist(&id)
+                    .await
+                    .map(|p| p.tracks)
+                    .unwrap_or_default();
+                (QueueSource::Playlist, tracks)
+            };
+            let _ = tx.send(QuickPlayCompleted {
+                generation,
+                source,
+                tracks,
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -1576,12 +1657,102 @@ impl MioTuneApp {
         }
     }
 
+    fn track_window_and_view_state(&mut self, ctx: &egui::Context) {
+        if self.window_visible && !self.overlay_expanded {
+            let (inner_rect, outer_rect, maximized, minimized) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.inner_rect, vp.outer_rect, vp.maximized, vp.minimized)
+            });
+            if !minimized.unwrap_or(false) {
+                let is_max = maximized.unwrap_or(false);
+                let mut next = self.tracked_window_state.clone().unwrap_or(WindowState {
+                    x: None,
+                    y: None,
+                    width: 1080.0,
+                    height: 700.0,
+                    maximized: false,
+                });
+                next.maximized = is_max;
+                if !is_max
+                    && let Some(ir) = inner_rect
+                    && ir.width() >= 700.0
+                    && ir.height() >= 480.0
+                {
+                    next.width = ir.width().round();
+                    next.height = ir.height().round();
+                    if let Some(or) = outer_rect
+                        && or.min.x > -10_000.0
+                        && or.min.y > -10_000.0
+                    {
+                        next.x = Some(or.min.x.round());
+                        next.y = Some(or.min.y.round());
+                    }
+                }
+                if self.tracked_window_state.as_ref() != Some(&next) {
+                    self.tracked_window_state = Some(next);
+                }
+            }
+        }
+
+        let cur_view_key = persistable_view_key(&self.view).or_else(|| self.persisted_view_key.clone());
+        let dirty = self.tracked_window_state != self.persisted_window_state
+            || cur_view_key != self.persisted_view_key
+            || self.show_queue_drawer != self.persisted_queue_drawer;
+
+        if dirty {
+            let since = *self.ui_state_dirty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(1) {
+                self.flush_window_and_view_state(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(1050));
+            }
+        } else {
+            self.ui_state_dirty_since = None;
+        }
+    }
+
+    fn flush_window_and_view_state(&mut self, synchronous: bool) {
+        let cur_view_key =
+            persistable_view_key(&self.view).or_else(|| self.persisted_view_key.clone());
+        let dirty = self.tracked_window_state != self.persisted_window_state
+            || cur_view_key != self.persisted_view_key
+            || self.show_queue_drawer != self.persisted_queue_drawer;
+        if !dirty {
+            self.ui_state_dirty_since = None;
+            return;
+        }
+
+        self.persisted_window_state = self.tracked_window_state.clone();
+        self.persisted_view_key = cur_view_key.clone();
+        self.persisted_queue_drawer = self.show_queue_drawer;
+        self.ui_state_dirty_since = None;
+
+        let store = Arc::clone(&self.store);
+        let win_state = self.persisted_window_state.clone();
+        let queue_drawer = self.persisted_queue_drawer;
+
+        let persist = move || {
+            let mut cfg = store.load_app_settings();
+            cfg.window = win_state;
+            cfg.last_view = cur_view_key;
+            cfg.show_queue_drawer = queue_drawer;
+            let _ = store.save_app_settings(&cfg);
+        };
+
+        if synchronous {
+            persist();
+        } else {
+            self.rt.spawn_blocking(persist);
+        }
+    }
+
     fn hide_to_tray(
         &mut self,
         ctx: &egui::Context,
         restore_prev_fg_if_overlay_opened: bool,
         clear_overlay_session: bool,
     ) {
+        self.flush_window_and_view_state(false);
         self.window_visible = false;
         self.overlay_typing_active = false;
         self.hide_suggestions();
@@ -1718,6 +1889,7 @@ impl MioTuneApp {
                     }
                 }
                 PlatformEvent::Quit => {
+                    self.flush_window_and_view_state(true);
                     self.quitting = true;
                     self.audio.stop();
                     self.overlay.destroy();
@@ -1839,6 +2011,17 @@ impl MioTuneApp {
             self.scan_cjk_tracks(&catalog.trending, ctx);
             self.home_shelves = catalog.shelves;
             self.trending_tracks = catalog.trending;
+        }
+
+        while let Ok(done) = self.quick_play_rx.try_recv() {
+            if done.generation != self.quick_play_generation {
+                continue;
+            }
+            self.quick_play_loading_card_id = None;
+            if !done.tracks.is_empty() {
+                self.scan_cjk_tracks(&done.tracks, ctx);
+                self.play_from_list(&done.tracks, 0, None, done.source, ctx);
+            }
         }
 
         while let Ok(done) = self.remote_playlist_rx.try_recv() {
@@ -2462,6 +2645,7 @@ impl MioTuneApp {
             if brand_resp.clicked() {
                 self.view = ActiveView::Home;
                 self.search_mode = SearchMode::Songs;
+                self.scroll_home_to_top = true;
                 self.hide_suggestions();
             }
             if brand_resp.hovered() {
@@ -2893,6 +3077,7 @@ impl MioTuneApp {
         if self.sidebar_nav_item(ui, "Home", self.view == ActiveView::Home, None, paint_home_icon) {
             self.view = ActiveView::Home;
             self.search_mode = SearchMode::Songs;
+            self.scroll_home_to_top = true;
             self.hide_suggestions();
             if !self.trending_loaded && !self.trending_loading {
                 self.request_home_catalog(&ctx);
@@ -3327,11 +3512,16 @@ impl MioTuneApp {
         let trending = self.trending_tracks.clone();
         let shelves = self.home_shelves.clone();
         let mut clicked_card: Option<HomePlaylistCard> = None;
+        let mut quick_play_card: Option<HomePlaylistCard> = None;
 
-        ScrollArea::vertical()
+        let mut home_scroll = ScrollArea::vertical()
             .id_salt("home_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.scroll_home_to_top) {
+            home_scroll = home_scroll.vertical_scroll_offset(0.0);
+        }
+
+        home_scroll.show(ui, |ui| {
                 ui.add_space(4.0);
 
                 // 1. Listen Again (quick personal resume at top)
@@ -3507,9 +3697,20 @@ impl MioTuneApp {
                                         card_rect.min,
                                         vec2(card_w, card_w),
                                     );
+                                    let badge_c = pos2(
+                                        cover_rect.max.x - 24.0,
+                                        cover_rect.max.y - 24.0,
+                                    );
+                                    let badge_rect =
+                                        egui::Rect::from_center_size(badge_c, vec2(36.0, 36.0));
+                                    let badge_hovered = hovered && ui.rect_contains_pointer(badge_rect);
+                                    let is_loading_quick =
+                                        self.quick_play_loading_card_id.as_deref()
+                                            == Some(card.id.as_str());
+
                                     if let Some(tex) = self.thumbs.get_or_request(
                                         &card.thumbnail,
-                                        ImageKind::Banner,
+                                        ImageKind::Cover,
                                         &ctx,
                                     ) {
                                         ui.painter().image(
@@ -3539,7 +3740,7 @@ impl MioTuneApp {
                                         );
                                     }
 
-                                    // Subtle rounded outline + hover Play badge (YouTube Music style)
+                                    // Subtle rounded outline + clickable Play button badge (bottom-right)
                                     ui.painter().rect_stroke(
                                         cover_rect,
                                         CornerRadius::same(8),
@@ -3553,29 +3754,36 @@ impl MioTuneApp {
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
-                                    if hovered {
-                                        let badge_c = pos2(
-                                            cover_rect.max.x - 24.0,
-                                            cover_rect.max.y - 24.0,
-                                        );
-                                        ui.painter().circle_filled(
-                                            badge_c,
-                                            16.0,
-                                            Color32::from_rgba_unmultiplied(0, 0, 0, 190),
-                                        );
-                                        let tri = vec![
-                                            badge_c + vec2(-4.0, -6.5),
-                                            badge_c + vec2(6.5, 0.0),
-                                            badge_c + vec2(-4.0, 6.5),
-                                        ];
-                                        ui.painter().add(egui::Shape::convex_polygon(
-                                            tri,
-                                            Color32::WHITE,
-                                            Stroke::NONE,
-                                        ));
+                                    if hovered || is_loading_quick {
+                                        let badge_r = if badge_hovered { 18.0 } else { 16.0 };
+                                        let badge_bg = if badge_hovered || is_loading_quick {
+                                            ACCENT_RED
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0, 0, 0, 200)
+                                        };
+                                        ui.painter().circle_filled(badge_c, badge_r, badge_bg);
+                                        if is_loading_quick {
+                                            ui.painter().circle_stroke(
+                                                badge_c,
+                                                7.0,
+                                                Stroke::new(2.0, Color32::WHITE),
+                                            );
+                                        } else {
+                                            let tri = vec![
+                                                badge_c + vec2(-4.0, -6.5),
+                                                badge_c + vec2(6.5, 0.0),
+                                                badge_c + vec2(-4.0, 6.5),
+                                            ];
+                                            ui.painter().add(egui::Shape::convex_polygon(
+                                                tri,
+                                                Color32::WHITE,
+                                                Stroke::NONE,
+                                            ));
+                                        }
                                     }
 
-                                    // Title + Subtitle underneath cover
+                                    // Title + Subtitle underneath cover (intersect with ScrollArea clip_rect
+                                    // so scrolled cards NEVER paint over the Bottom Player Bar!)
                                     let text_rect = egui::Rect::from_min_max(
                                         pos2(card_rect.min.x, cover_rect.max.y + 8.0),
                                         card_rect.max,
@@ -3585,7 +3793,7 @@ impl MioTuneApp {
                                             .max_rect(text_rect)
                                             .layout(Layout::top_down(Align::LEFT)),
                                     );
-                                    text_ui.set_clip_rect(text_rect);
+                                    text_ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
                                     text_ui.spacing_mut().item_spacing.y = 2.0;
                                     text_ui.add(
                                         egui::Label::new(
@@ -3606,9 +3814,17 @@ impl MioTuneApp {
                                             .wrap(),
                                         );
                                     }
-                                }
-                                if card_resp.clicked() {
-                                    clicked_card = Some(card.clone());
+
+                                    if card_resp.clicked() {
+                                        let hit_play = card_resp
+                                            .interact_pointer_pos()
+                                            .is_some_and(|p| badge_rect.contains(p));
+                                        if hit_play {
+                                            quick_play_card = Some(card.clone());
+                                        } else {
+                                            clicked_card = Some(card.clone());
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -3713,7 +3929,9 @@ impl MioTuneApp {
                 }
             });
 
-        if let Some(card) = clicked_card {
+        if let Some(card) = quick_play_card {
+            self.quick_play_home_card(card, &ctx);
+        } else if let Some(card) = clicked_card {
             self.open_remote_playlist(card, &ctx);
         }
     }
@@ -6130,6 +6348,7 @@ impl eframe::App for MioTuneApp {
         self.drain_platform_events(ctx);
         self.poll_background(ctx);
         self.dispatch_due_suggestions(ctx);
+        self.track_window_and_view_state(ctx);
 
         // Sync Overlay Mode state + window title so user always knows when in Overlay Mode
         let now_expanded = self.overlay.is_expanded_from_overlay();
@@ -6239,6 +6458,7 @@ impl eframe::App for MioTuneApp {
                 || self.artist_loading
                 || self.album_loading
                 || self.remote_playlist_loading
+                || self.quick_play_loading_card_id.is_some()
                 || self.radio_loading
                 || self.settings_modal.update_checking
                 || self.settings_modal.update_downloading
@@ -6321,8 +6541,45 @@ impl eframe::App for MioTuneApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_window_and_view_state(true);
         self.audio.stop();
         self.overlay.destroy();
+    }
+}
+
+fn persistable_view_key(view: &ActiveView) -> Option<String> {
+    match view {
+        ActiveView::Home => Some("home".to_string()),
+        ActiveView::Live => Some("live".to_string()),
+        ActiveView::Podcast => Some("podcast".to_string()),
+        ActiveView::Liked => Some("liked".to_string()),
+        ActiveView::Playlists => Some("playlists".to_string()),
+        ActiveView::PlaylistDetail(id) => Some(format!("playlist:{id}")),
+        ActiveView::SearchResults
+        | ActiveView::RemotePlaylist(_)
+        | ActiveView::Artist(_)
+        | ActiveView::Album(_) => None,
+    }
+}
+
+fn restore_saved_view(
+    saved: Option<&str>,
+    playlists: &[SavedPlaylist],
+) -> (ActiveView, SearchMode) {
+    match saved.unwrap_or("home") {
+        "live" => (ActiveView::Live, SearchMode::Live),
+        "podcast" => (ActiveView::Podcast, SearchMode::Podcast),
+        "liked" => (ActiveView::Liked, SearchMode::Songs),
+        "playlists" => (ActiveView::Playlists, SearchMode::Songs),
+        other => {
+            if let Some(pl_id) = other.strip_prefix("playlist:") {
+                if playlists.iter().any(|p| p.id == pl_id) {
+                    return (ActiveView::PlaylistDetail(pl_id.to_string()), SearchMode::Songs);
+                }
+                return (ActiveView::Playlists, SearchMode::Songs);
+            }
+            (ActiveView::Home, SearchMode::Songs)
+        }
     }
 }
 

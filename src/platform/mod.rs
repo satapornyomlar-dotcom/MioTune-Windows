@@ -44,6 +44,46 @@ pub fn trim_working_set_once() {
     }
 }
 
+/// Returns `true` if a saved window's top-left logical position `(x, y)` still lands on a
+/// connected display (guards against invisible off-screen windows after disconnecting a monitor).
+pub fn is_window_pos_on_screen(x: f32, y: f32, width: f32, height: f32) -> bool {
+    if !x.is_finite() || !y.is_finite() || x < -10_000.0 || y < -10_000.0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+        use windows::Win32::UI::HiDpi::GetDpiForSystem;
+
+        #[allow(unsafe_code)]
+        unsafe {
+            let scale = (GetDpiForSystem().max(96) as f32) / 96.0;
+            // Probe both top-left titlebar grip and approximate window center in physical pixels
+            let probes = [
+                ((x + 60.0) * scale, (y + 30.0) * scale),
+                ((x + width * 0.5) * scale, (y + height * 0.5) * scale),
+                (x + 60.0, y + 30.0),
+            ];
+            probes.iter().any(|&(px, py)| {
+                let hmon = MonitorFromPoint(
+                    POINT {
+                        x: px.round() as i32,
+                        y: py.round() as i32,
+                    },
+                    MONITOR_DEFAULTTONULL,
+                );
+                !hmon.is_invalid()
+            })
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (width, height);
+        true
+    }
+}
+
 /// Enables Windows 10/11 immersive dark titlebar on the main native window.
 pub fn enable_dark_titlebar(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]

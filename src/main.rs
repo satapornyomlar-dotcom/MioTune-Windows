@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use miotune_windows::core::storage::{LocalStore, default_data_dir};
+use miotune_windows::platform::is_window_pos_on_screen;
 use miotune_windows::ui::MioTuneApp;
 use std::sync::Arc;
 
@@ -17,11 +19,32 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    let saved_settings = LocalStore::new(default_data_dir()).load_app_settings();
+
+    let (init_w, init_h, init_pos, init_max) = match saved_settings.window {
+        Some(w) if w.width.is_finite() && w.height.is_finite() => {
+            let width = w.width.clamp(720.0, 3840.0);
+            let height = w.height.clamp(500.0, 2160.0);
+            let pos = match (w.x, w.y) {
+                (Some(x), Some(y)) if is_window_pos_on_screen(x, y, width, height) => Some([x, y]),
+                _ => None,
+            };
+            (width, height, pos, w.maximized)
+        }
+        _ => (1080.0, 700.0, None, false),
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MioTune")
-        .with_inner_size([1080.0, 700.0])
+        .with_inner_size([init_w, init_h])
         .with_min_inner_size([720.0, 500.0]);
 
+    if let Some([x, y]) = init_pos {
+        viewport = viewport.with_position([x, y]);
+    }
+    if init_max {
+        viewport = viewport.with_maximized(true);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

@@ -344,7 +344,7 @@ fn settings_json_is_backward_compatible_and_persists_eq_and_bitrate() {
     assert_eq!(loaded.cache_limit_mb, 200);
     assert_eq!(loaded.piped_instances.as_ref().unwrap().len(), 1);
 
-    // Save Phase 3 custom EQ + Low bitrate + 1 GB cache limit and reload
+    // Save Phase 3 custom EQ + Low bitrate + 1 GB cache limit + window state and reload
     let updated = AppSettings {
         piped_instances: loaded.piped_instances,
         eq: EqConfig {
@@ -356,6 +356,15 @@ fn settings_json_is_backward_compatible_and_persists_eq_and_bitrate() {
         },
         preferred_bitrate: BitrateQuality::Low,
         cache_limit_mb: 1024,
+        window: Some(miotune_windows::core::storage::WindowState {
+            x: Some(120.0),
+            y: Some(80.0),
+            width: 1280.0,
+            height: 800.0,
+            maximized: true,
+        }),
+        last_view: Some("liked".to_string()),
+        show_queue_drawer: true,
     };
     store.save_app_settings(&updated).unwrap();
 

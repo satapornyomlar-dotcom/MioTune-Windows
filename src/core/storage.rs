@@ -71,6 +71,20 @@ pub fn sanitize_cache_limit_mb(mb: u64) -> u64 {
     }
 }
 
+/// Persisted main window geometry so reopening MioTune restores exact size, position & maximize state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Application settings persisted in `settings.json` (forward-compatible with defaults).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +97,12 @@ pub struct AppSettings {
     pub preferred_bitrate: BitrateQuality,
     #[serde(default = "default_cache_limit_mb")]
     pub cache_limit_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_view: Option<String>,
+    #[serde(default)]
+    pub show_queue_drawer: bool,
 }
 
 impl Default for AppSettings {
@@ -92,6 +112,9 @@ impl Default for AppSettings {
             eq: EqConfig::default(),
             preferred_bitrate: BitrateQuality::default(),
             cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+            window: None,
+            last_view: None,
+            show_queue_drawer: false,
         }
     }
 }
