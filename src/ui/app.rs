@@ -53,8 +53,8 @@ use crate::ui::icons::{
     paint_brand_dot, paint_circular_texture, paint_heart_icon, paint_home_icon, paint_live_icon,
     paint_more_dots_icon, paint_music_note_icon, paint_next_icon, paint_play_pause_circle,
     paint_playlist_icon, paint_plus_icon, paint_podcast_icon, paint_prev_icon, paint_queue_icon,
-    paint_repeat_icon, paint_search_icon, paint_settings_icon, paint_shuffle_icon,
-    paint_speaker_icon, sleek_slider,
+    paint_refresh_icon, paint_repeat_icon, paint_search_icon, paint_settings_icon,
+    paint_shuffle_icon, paint_speaker_icon, sleek_slider,
 };
 use crate::ui::modals::{
     AddToPlaylistModalState, ImportPanelUi, ModalAction, SettingsModalState,
@@ -81,6 +81,8 @@ use tokio::runtime::Runtime;
 
 const LIKED_PLAYLIST_ID: &str = "__liked__";
 const SEARCH_CACHE_TTL_SECS: u64 = 300;
+const HOME_AUTO_REFRESH_TTL_SECS: u64 = 30 * 60;
+const HOME_MANUAL_REFRESH_COOLDOWN_SECS: u64 = 5;
 const SUGGEST_DEBOUNCE_MS: u64 = 120;
 const RECENT_PLAYED_IDS_CAP: usize = 80;
 const PODCAST_UPNEXT_MAX: usize = 8;
@@ -270,6 +272,7 @@ pub struct MioTuneApp {
     home_shelves: Vec<HomeShelf>,
     shelf_scroll_offsets: HashMap<String, f32>,
     scroll_home_to_top: bool,
+    home_loaded_at: Option<Instant>,
     home_catalog_tx: mpsc::Sender<HomeCatalog>,
     home_catalog_rx: mpsc::Receiver<HomeCatalog>,
     quick_play_loading_card_id: Option<String>,
@@ -591,6 +594,7 @@ impl MioTuneApp {
             home_shelves: Vec::new(),
             shelf_scroll_offsets: HashMap::new(),
             scroll_home_to_top: false,
+            home_loaded_at: None,
             home_catalog_tx,
             home_catalog_rx,
             quick_play_loading_card_id: None,
@@ -825,6 +829,87 @@ impl MioTuneApp {
             });
             ctx_clone.request_repaint();
         });
+    }
+
+    /// Smart Home click:
+    /// - If already on Home: scroll back to top AND refresh Home (5s anti-spam cooldown).
+    /// - If coming from another view: switch back to Home immediately using cache, or quietly
+    ///   auto-refresh if the Home catalog is older than 30 minutes.
+    fn on_home_button_clicked(&mut self, ctx: &egui::Context) {
+        let already_home = self.view == ActiveView::Home;
+        self.view = ActiveView::Home;
+        self.search_mode = SearchMode::Songs;
+        self.hide_suggestions();
+
+        if already_home {
+            self.scroll_home_to_top = true;
+            let cooldown_ok = self.home_loaded_at.is_none_or(|t| {
+                t.elapsed() >= Duration::from_secs(HOME_MANUAL_REFRESH_COOLDOWN_SECS)
+            });
+            if cooldown_ok && !self.trending_loading {
+                self.request_home_catalog(ctx);
+                self.request_home_recommended(ctx);
+            }
+        } else {
+            let ttl_expired = self
+                .home_loaded_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(HOME_AUTO_REFRESH_TTL_SECS));
+            if (!self.trending_loaded || ttl_expired) && !self.trending_loading {
+                self.request_home_catalog(ctx);
+            }
+            if (!self.recommended_loaded || ttl_expired) && !self.recommended_loading {
+                self.request_home_recommended(ctx);
+            }
+        }
+    }
+
+    fn is_active_view_loading(&self) -> bool {
+        match &self.view {
+            ActiveView::Home => self.trending_loading || self.recommended_loading,
+            ActiveView::SearchResults => self.search_loading,
+            ActiveView::Live => self.live_loading,
+            ActiveView::Podcast => self.podcast_loading,
+            ActiveView::Artist(_) => self.artist_loading,
+            ActiveView::Album(_) => self.album_loading,
+            ActiveView::RemotePlaylist(_) => self.remote_playlist_loading,
+            ActiveView::Liked | ActiveView::Playlists | ActiveView::PlaylistDetail(_) => false,
+        }
+    }
+
+    fn refresh_active_view(&mut self, ctx: &egui::Context) {
+        match self.view.clone() {
+            ActiveView::Home => {
+                self.scroll_home_to_top = true;
+                self.request_home_catalog(ctx);
+                self.request_home_recommended(ctx);
+            }
+            ActiveView::Live => {
+                self.request_feed(FeedKind::Live, ctx);
+            }
+            ActiveView::Podcast => {
+                self.request_feed(FeedKind::Podcast, ctx);
+            }
+            ActiveView::SearchResults => {
+                let q = self.search_query.trim().to_ascii_lowercase();
+                if !q.is_empty() {
+                    let key = format!("{}:{}", self.search_mode.as_str(), q);
+                    self.search_cache.remove(&key);
+                    self.trigger_search(ctx);
+                }
+            }
+            ActiveView::Artist(id) => {
+                self.open_artist_page(id, ctx);
+            }
+            ActiveView::Album(id) => {
+                self.open_album_page(id, ctx);
+            }
+            ActiveView::RemotePlaylist(card) => {
+                self.open_remote_playlist(card, ctx);
+            }
+            ActiveView::Liked | ActiveView::Playlists | ActiveView::PlaylistDetail(_) => {
+                self.refresh_library_cache();
+            }
+        }
     }
 
     fn request_home_catalog(&mut self, ctx: &egui::Context) {
@@ -2001,6 +2086,7 @@ impl MioTuneApp {
         while let Ok(catalog) = self.home_catalog_rx.try_recv() {
             self.trending_loading = false;
             self.trending_loaded = true;
+            self.home_loaded_at = Some(Instant::now());
             for shelf in &catalog.shelves {
                 self.scan_cjk_text(&shelf.title, ctx);
                 for card in &shelf.items {
@@ -2643,10 +2729,7 @@ impl MioTuneApp {
                 TEXT_PRIMARY,
             );
             if brand_resp.clicked() {
-                self.view = ActiveView::Home;
-                self.search_mode = SearchMode::Songs;
-                self.scroll_home_to_top = true;
-                self.hide_suggestions();
+                self.on_home_button_clicked(&ctx);
             }
             if brand_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2673,7 +2756,7 @@ impl MioTuneApp {
                 + if eq_active { 78.0 } else { 0.0 }
                 + if is_podcast_auto_low { 76.0 } else { 0.0 };
             let right_controls_w = 186.0 + extra_badges_w;
-            let pill_w = (bar_w - 130.0 - right_controls_w - 24.0).clamp(160.0, 460.0);
+            let pill_w = (bar_w - 130.0 - right_controls_w - 60.0).clamp(150.0, 440.0);
 
             let pill_frame = Frame::new()
                 .fill(BG_SURFACE_ELEVATED)
@@ -2812,6 +2895,39 @@ impl MioTuneApp {
                     });
                 });
             search_pill_rect = pill_frame.response.rect;
+
+            ui.add_space(6.0);
+
+            // Compact circular Refresh button right next to Search pill (refreshes active view)
+            let active_loading = self.is_active_view_loading();
+            let (ref_rect, ref_resp) =
+                ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+            if active_loading {
+                let mut sp_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ref_rect)
+                        .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                sp_ui.spinner();
+            } else {
+                if ref_resp.hovered() {
+                    ui.painter()
+                        .circle_filled(ref_rect.center(), 14.0, BG_SURFACE_HOVER);
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                paint_refresh_icon(
+                    ui.painter(),
+                    ref_rect.center(),
+                    if ref_resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                );
+                if ref_resp.on_hover_text("Refresh current page").clicked() {
+                    self.refresh_active_view(&ctx);
+                }
+            }
 
             // RIGHT: Overlay Mode red indicator (right next to window minimize/close) + Settings + Bitrate
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3075,16 +3191,7 @@ impl MioTuneApp {
 
         ui.add_space(8.0);
         if self.sidebar_nav_item(ui, "Home", self.view == ActiveView::Home, None, paint_home_icon) {
-            self.view = ActiveView::Home;
-            self.search_mode = SearchMode::Songs;
-            self.scroll_home_to_top = true;
-            self.hide_suggestions();
-            if !self.trending_loaded && !self.trending_loading {
-                self.request_home_catalog(&ctx);
-            }
-            if !self.recommended_loaded && !self.recommended_loading {
-                self.request_home_recommended(&ctx);
-            }
+            self.on_home_button_clicked(&ctx);
         }
         if self.sidebar_nav_item(ui, "Live", self.view == ActiveView::Live, None, paint_live_icon) {
             self.view = ActiveView::Live;

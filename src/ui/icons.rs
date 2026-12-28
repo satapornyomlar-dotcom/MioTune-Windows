@@ -9,6 +9,31 @@ use egui::{
 };
 use std::f32::consts::TAU;
 
+/// Crisp vector circular refresh arrow (`↻`) for the Topbar refresh button.
+pub fn paint_refresh_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let r = 6.2_f32;
+    let st = Stroke::new(1.7, color);
+    // Draw a ~290-degree clockwise arc starting from top-right
+    let steps = 18;
+    let start_angle = -0.35_f32; // slightly above 3 o'clock
+    let sweep = 5.05_f32; // ~290 deg
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_angle + sweep * (i as f32 / steps as f32);
+        pts.push(c + vec2(a.cos() * r, a.sin() * r));
+    }
+    painter.add(Shape::line(pts, st));
+
+    // Arrowhead at the leading (top-right) tip of the arc
+    let tip = c + vec2((start_angle + sweep).cos() * r, (start_angle + sweep).sin() * r);
+    let head = vec![
+        tip + vec2(1.4, -3.2),
+        tip + vec2(3.0, 2.2),
+        tip + vec2(-2.6, 1.0),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+}
+
 /// Crisp DPI-independent vector music note icon for thumbnail placeholders (never shows font tofu `[]`).
 pub fn paint_music_note_icon(painter: &Painter, c: Pos2, size: f32, color: Color32) {
     let s = (size / 20.0).clamp(0.55, 2.5);
