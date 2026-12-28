@@ -90,11 +90,14 @@ jobs:
           Remove-Item $zipStage -Recurse -Force
 
           # Build a lightweight Inno Setup installer if ISCC is available on the runner
-          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $isccPath = $null
+          $isccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $isccPath = $isccCmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
-          if ($iscc) {
+          if ($isccPath) {
             $issPath = Join-Path $dist "miotune.iss"
             $absExe = (Resolve-Path $exeSrc).Path
             $absDist = (Resolve-Path $dist).Path
@@ -112,6 +115,8 @@ jobs:
               'ArchitecturesAllowed=x64compatible'
               'ArchitecturesInstallIn64BitMode=x64compatible'
               'PrivilegesRequired=lowest'
+              'CloseApplications=yes'
+              'CloseApplicationsFilter=MioTune.exe,miotune-windows.exe'
               ''
               '[Files]'
               "Source: `"$absExe`"; DestDir: `"{app}`"; DestName: `"MioTune.exe`"; Flags: ignoreversion"
@@ -121,10 +126,13 @@ jobs:
               'Name: "{autodesktop}\MioTune"; Filename: "{app}\MioTune.exe"'
               ''
               '[Run]'
-              'Filename: "{app}\MioTune.exe"; Description: "Launch MioTune"; Flags: nowait postinstall skipifsilent'
+              'Filename: "{app}\MioTune.exe"; Description: "Launch MioTune"; Flags: nowait postinstall'
             )
             $issLines -join "`r`n" | Set-Content -Path $issPath -Encoding UTF8
-            & $iscc.FullName $issPath
+            & $isccPath $issPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "ISCC failed with exit code $LASTEXITCODE"
+            }
             Remove-Item $issPath -Force -ErrorAction SilentlyContinue
           }
 

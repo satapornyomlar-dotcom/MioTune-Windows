@@ -287,6 +287,8 @@ where
 }
 
 /// Launches a downloaded Windows `.exe` installer/binary or reveals a `.zip` in Explorer.
+/// For Inno Setup installers (`*Setup*.exe` / `*installer*.exe`), passes `/SILENT /CLOSEAPPLICATIONS`
+/// so updating from `v0.1.0 -> v0.1.1` installs cleanly and auto-relaunches the new version.
 pub fn launch_downloaded_update(path: &Path) -> Result<(), CoreError> {
     if !path.is_file() {
         return Err(CoreError::Storage("Downloaded update file not found".into()));
@@ -296,12 +298,20 @@ pub fn launch_downloaded_update(path: &Path) -> Result<(), CoreError> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let file_name_lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
     #[cfg(target_os = "windows")]
     {
         if ext == "exe" {
-            std::process::Command::new(path)
-                .spawn()
+            let mut cmd = std::process::Command::new(path);
+            if file_name_lower.contains("setup") || file_name_lower.contains("installer") {
+                cmd.args(["/SILENT", "/CLOSEAPPLICATIONS", "/NOCANCEL"]);
+            }
+            cmd.spawn()
                 .map_err(|e| CoreError::Storage(format!("Failed launching installer: {e}")))?;
         } else {
             std::process::Command::new("explorer.exe")
@@ -314,7 +324,7 @@ pub fn launch_downloaded_update(path: &Path) -> Result<(), CoreError> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = ext;
+        let _ = (ext, file_name_lower);
         Ok(())
     }
 }

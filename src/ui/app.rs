@@ -1848,12 +1848,25 @@ impl MioTuneApp {
                 Ok(path) => match launch_downloaded_update(&path) {
                     Ok(()) => {
                         self.settings_modal.update_error = None;
-                        self.settings_modal.update_status_msg = Some(format!(
-                            "Launched update package: {}",
-                            path.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("update")
-                        ));
+                        let is_exe = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                        if is_exe {
+                            // Exit cleanly immediately so the silent installer can overwrite
+                            // MioTune.exe without a file lock and auto-relaunch the new version.
+                            self.quitting = true;
+                            self.audio.stop();
+                            self.overlay.destroy();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.settings_modal.update_status_msg = Some(format!(
+                                "Opened update package: {}",
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("update")
+                            ));
+                        }
                     }
                     Err(e) => {
                         self.settings_modal.update_error = Some(e.to_string());
