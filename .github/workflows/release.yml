@@ -1,0 +1,161 @@
+name: Release Build (Windows Native)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0; defaults to Cargo.toml version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-native
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Windows x64 Native (.exe + Portable .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and release tag
+        id: ver
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVer = $Matches[1]
+          } else {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $tag = if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$pkgVer"
+          }
+          Write-Host "Package version: $pkgVer | Release tag: $tag"
+          "version=$pkgVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Run clippy & tests
+        shell: pwsh
+        run: |
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build optimized Windows release binary
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+
+      - name: Package standalone .exe, portable .zip, optional Inno Setup installer & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $exeSrc = "target\release\miotune-windows.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Release binary not found at $exeSrc"
+          }
+
+          $standaloneExe = Join-Path $dist "MioTune-Windows-v$ver-x64.exe"
+          Copy-Item $exeSrc $standaloneExe -Force
+
+          $zipStage = Join-Path $dist "portable_stage"
+          New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+          Copy-Item $exeSrc (Join-Path $zipStage "MioTune.exe") -Force
+          $portableZip = Join-Path $dist "MioTune-Windows-v$ver-x64-portable.zip"
+          Compress-Archive -Path "$zipStage\*" -DestinationPath $portableZip -Force
+          Remove-Item $zipStage -Recurse -Force
+
+          # Build a lightweight Inno Setup installer if ISCC is available on the runner
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if ($iscc) {
+            $issPath = Join-Path $dist "miotune.iss"
+            $absExe = (Resolve-Path $exeSrc).Path
+            $absDist = (Resolve-Path $dist).Path
+            $issLines = @(
+              '[Setup]'
+              'AppId={{7E84C244-5F93-4A54-8364-4806D6E8D1C9}'
+              'AppName=MioTune'
+              "AppVersion=$ver"
+              'DefaultDirName={autopf}\MioTune'
+              'DefaultGroupName=MioTune'
+              "OutputDir=$absDist"
+              "OutputBaseFilename=MioTune-Windows-v$ver-x64-Setup"
+              'Compression=lzma2/max'
+              'SolidCompression=yes'
+              'ArchitecturesAllowed=x64compatible'
+              'ArchitecturesInstallIn64BitMode=x64compatible'
+              'PrivilegesRequired=lowest'
+              ''
+              '[Files]'
+              "Source: `"$absExe`"; DestDir: `"{app}`"; DestName: `"MioTune.exe`"; Flags: ignoreversion"
+              ''
+              '[Icons]'
+              'Name: "{group}\MioTune"; Filename: "{app}\MioTune.exe"'
+              'Name: "{autodesktop}\MioTune"; Filename: "{app}\MioTune.exe"'
+              ''
+              '[Run]'
+              'Filename: "{app}\MioTune.exe"; Description: "Launch MioTune"; Flags: nowait postinstall skipifsilent'
+            )
+            $issLines -join "`r`n" | Set-Content -Path $issPath -Encoding UTF8
+            & $iscc.FullName $issPath
+            Remove-Item $issPath -Force -ErrorAction SilentlyContinue
+          }
+
+          $artifacts = Get-ChildItem $dist -File | Where-Object { $_.Extension -in ".exe", ".zip" }
+          $sums = foreach ($f in $artifacts) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $sums | Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Encoding UTF8
+          Get-ChildItem $dist -File | Format-Table Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} -AutoSize
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: miotune-windows-x64
+          path: dist/*
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $files = Get-ChildItem "dist" -File | ForEach-Object { $_.FullName }
+          $notes = "MioTune Windows Native $tag — pure-Rust, zero-WebView2 ultra-low-RAM audio player with Direct2D in-game overlay, 3-band Biquad EQ, Spotify/CSV importer, Live/Podcast feeds, and Radio tuner."
+
+          gh release view "$tag" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" @files --clobber
+          } else {
+            gh release create "$tag" @files --title "MioTune Windows Native $tag" --notes "$notes"
+          }
