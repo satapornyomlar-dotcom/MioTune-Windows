@@ -358,9 +358,11 @@ pub fn sleek_slider(
     let track_max_x = (rect.max.x - pad_x).max(track_min_x + 1.0);
     let track_w = track_max_x - track_min_x;
 
-    let interacted = resp.clicked() || resp.dragged();
+    let interacted = resp.is_pointer_button_down_on() || resp.dragged() || resp.clicked();
     if interacted
-        && let Some(pointer) = resp.interact_pointer_pos()
+        && let Some(pointer) = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.ctx().pointer_interact_pos())
     {
         let frac = ((pointer.x - track_min_x) / track_w).clamp(0.0, 1.0);
         let mut next = min + frac * span;
@@ -374,16 +376,30 @@ pub fn sleek_slider(
             *value = next;
             resp.mark_changed();
         }
+        ui.ctx().request_repaint();
     }
 
-    let hovered_or_dragged = resp.hovered() || resp.dragged();
+    let hovered_or_dragged =
+        resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on();
     if hovered_or_dragged {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let frac = ((*value - min) / span).clamp(0.0, 1.0);
+    let target_frac = ((*value - min) / span).clamp(0.0, 1.0);
+    let anim_time = if resp.dragged() || resp.is_pointer_button_down_on() {
+        0.035
+    } else {
+        0.10
+    };
+    let frac = ui
+        .ctx()
+        .animate_value_with_time(resp.id.with("visual_frac"), target_frac, anim_time)
+        .clamp(0.0, 1.0);
     let cy = rect.center().y;
-    let track_h = if hovered_or_dragged { 4.5 } else { 3.5 };
+    let target_track_h = if hovered_or_dragged { 4.5 } else { 3.5 };
+    let track_h = ui
+        .ctx()
+        .animate_value_with_time(resp.id.with("track_h"), target_track_h, 0.08);
     let track_rect = Rect::from_min_max(
         pos2(track_min_x, cy - track_h * 0.5),
         pos2(track_max_x, cy + track_h * 0.5),
@@ -432,13 +448,16 @@ pub fn sleek_slider(
     }
 
     // Crisp solid white circular knob with soft drop-shadow halo
-    let knob_r = if resp.dragged() {
+    let target_knob_r = if resp.dragged() || resp.is_pointer_button_down_on() {
         7.0
     } else if resp.hovered() {
         6.5
     } else {
         5.5
     };
+    let knob_r = ui
+        .ctx()
+        .animate_value_with_time(resp.id.with("knob_r"), target_knob_r, 0.08);
     let knob_center = pos2(knob_x, cy);
     painter.circle_filled(
         knob_center,

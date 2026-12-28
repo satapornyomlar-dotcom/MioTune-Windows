@@ -12,6 +12,16 @@ use thiserror::Error;
 /// Ring buffer duration in seconds (2s of stereo f32 at 48 kHz = ~768 KB RAM).
 const RING_BUFFER_SECS: usize = 2;
 
+/// Master output ceiling (30% lower than full scale so max volume isn't overly loud).
+const MASTER_VOLUME_SCALE: f32 = 0.70;
+
+/// Converts UI volume `[0.0, 1.0]` to perceptual audio amplitude gain with a 30% master reduction.
+#[inline]
+fn volume_to_gain(volume: f32) -> f32 {
+    let v = volume.clamp(0.0, 1.0);
+    v * v * MASTER_VOLUME_SCALE
+}
+
 #[derive(Debug, Error)]
 pub enum OutputError {
     #[error("No default audio output device available")]
@@ -206,7 +216,11 @@ where
                 }
 
                 let playing = control.is_playing.load(Ordering::Acquire);
-                let target_vol = if playing { control.volume() } else { 0.0 };
+                let target_vol = if playing {
+                    volume_to_gain(control.volume())
+                } else {
+                    0.0
+                };
                 let out_frames = data.len() / device_channels;
                 let mut rendered_audio_frames = 0u64;
 

@@ -6,6 +6,7 @@ use crate::audio::dsp::{AudioProcessor, DspPipeline};
 use crate::audio::http_source::{HttpMediaSource, RefreshedStream, StreamCancel, UrlRefreshFn};
 use crate::audio::output::{OutputControl, WasapiOutput};
 use crate::audio::resampler::StreamingResampler;
+use crate::core::cache::RollingCache;
 use crate::core::{BitrateQuality, CompositeProvider, MusicProvider, StreamSelection, Track};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -132,7 +133,17 @@ enum WorkerCmd {
     OpenStream {
         generation: u64,
         selection: Box<StreamSelection>,
+        quality: BitrateQuality,
         cancel: Arc<StreamCancel>,
+        start_pos_secs: f64,
+        auto_play: bool,
+    },
+    OpenCachedFile {
+        generation: u64,
+        track: Box<Track>,
+        quality: BitrateQuality,
+        path: std::path::PathBuf,
+        mime_type: String,
         start_pos_secs: f64,
         auto_play: bool,
     },
@@ -168,6 +179,7 @@ pub fn resolve_effective_bitrate(user_pref: BitrateQuality, track: &Track) -> Bi
 pub struct AudioEngine {
     rt: Handle,
     provider: Arc<CompositeProvider>,
+    cache: Option<Arc<RollingCache>>,
     generation: Arc<AtomicU64>,
     control: Arc<OutputControl>,
     clock: Arc<PositionClock>,
@@ -181,6 +193,14 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new(rt: Handle, provider: Arc<CompositeProvider>) -> Self {
+        Self::with_cache(rt, provider, None)
+    }
+
+    pub fn with_cache(
+        rt: Handle,
+        provider: Arc<CompositeProvider>,
+        cache: Option<Arc<RollingCache>>,
+    ) -> Self {
         let generation = Arc::new(AtomicU64::new(0));
         let control = OutputControl::new(0.8);
         let clock = Arc::new(PositionClock::new());
@@ -203,6 +223,7 @@ impl AudioEngine {
         let worker_ctx = WorkerContext {
             rt: rt.clone(),
             provider: Arc::clone(&provider),
+            cache: cache.clone(),
             generation: Arc::clone(&generation),
             control: Arc::clone(&control),
             clock: Arc::clone(&clock),
@@ -220,6 +241,7 @@ impl AudioEngine {
         Self {
             rt,
             provider,
+            cache,
             generation,
             control,
             clock,
@@ -454,6 +476,23 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(WorkerCmd::CancelForGeneration(next_gen));
         notify_repaint(&self.repaint_cb);
 
+        // Fast 0-network path: if this track + bitrate is already in RollingCache on disk,
+        // play straight from std::fs::File with instant seek and 0 extra RAM!
+        if let Some(ref cache) = self.cache
+            && let Some((cached_path, mime_type)) = cache.cached_audio_file(&track.id, quality)
+        {
+            let _ = self.cmd_tx.send(WorkerCmd::OpenCachedFile {
+                generation: next_gen,
+                track: Box::new(track),
+                quality,
+                path: cached_path,
+                mime_type,
+                start_pos_secs,
+                auto_play,
+            });
+            return;
+        }
+
         let provider = Arc::clone(&self.provider);
         let generation_ref = Arc::clone(&self.generation);
         let meta_ref = Arc::clone(&self.meta);
@@ -487,9 +526,13 @@ impl AudioEngine {
                     {
                         selection.track.artist = track_fallback.artist;
                     }
+                    if selection.track.media_type.is_none() {
+                        selection.track.media_type = track_fallback.media_type;
+                    }
                     let _ = cmd_tx.send(WorkerCmd::OpenStream {
                         generation: next_gen,
                         selection: Box::new(selection),
+                        quality,
                         cancel,
                         start_pos_secs,
                         auto_play,
@@ -523,6 +566,7 @@ impl Drop for AudioEngine {
 struct WorkerContext {
     rt: Handle,
     provider: Arc<CompositeProvider>,
+    cache: Option<Arc<RollingCache>>,
     generation: Arc<AtomicU64>,
     control: Arc<OutputControl>,
     clock: Arc<PositionClock>,
@@ -781,9 +825,166 @@ impl WorkerContext {
                     *output = None;
                 }
             }
+            WorkerCmd::OpenCachedFile {
+                generation,
+                track,
+                quality,
+                path,
+                mime_type,
+                start_pos_secs,
+                auto_play,
+            } => {
+                if generation != self.generation.load(Ordering::Acquire) {
+                    return;
+                }
+
+                self.control.is_playing.store(false, Ordering::Release);
+                let open_flush = self.flush_ring(output.as_ref());
+                *active = None;
+
+                if output.is_none()
+                    && let Ok(new_out) = WasapiOutput::open_default(Arc::clone(&self.control))
+                {
+                    self.clock.set_device_rate(new_out.sample_rate);
+                    dsp.configure(new_out.sample_rate, 2);
+                    if let Ok(mut m) = self.meta.lock() {
+                        m.output_device = new_out.device_name.clone();
+                    }
+                    *last_heartbeat = new_out.heartbeat();
+                    *last_heartbeat_at = Instant::now();
+                    *output = Some(new_out);
+                }
+
+                let file = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        if let Some(ref c) = self.cache {
+                            c.evict_key(&track.id, quality);
+                        }
+                        if generation == self.generation.load(Ordering::Acquire) {
+                            if let Ok(mut m) = self.meta.lock() {
+                                m.status =
+                                    PlaybackStatus::Error(format!("Cached file open failed: {err}"));
+                            }
+                            notify_repaint(&self.repaint_cb);
+                        }
+                        return;
+                    }
+                };
+
+                let fallback_dur = if track.duration_secs > 0 {
+                    Some(track.duration_secs as f64)
+                } else {
+                    None
+                };
+
+                let mut decoder =
+                    match AudioDecoderSession::open(Box::new(file), &mime_type, fallback_dur) {
+                        Ok(dec) => dec,
+                        Err(err) => {
+                            if let Some(ref c) = self.cache {
+                                c.evict_key(&track.id, quality);
+                            }
+                            if generation == self.generation.load(Ordering::Acquire) {
+                                if let Ok(mut m) = self.meta.lock() {
+                                    m.status = PlaybackStatus::Error(err.to_string());
+                                }
+                                notify_repaint(&self.repaint_cb);
+                            }
+                            return;
+                        }
+                    };
+
+                if generation != self.generation.load(Ordering::Acquire) {
+                    return;
+                }
+
+                let initial_seek = self
+                    .meta
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| {
+                        m.pending_seek
+                            .take()
+                            .filter(|(g, _)| *g == generation)
+                            .map(|(_, pos)| pos)
+                    })
+                    .unwrap_or(start_pos_secs);
+
+                let actual_pos = if initial_seek > 0.05 && decoder.is_seekable() {
+                    decoder.seek_to_secs(initial_seek).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+
+                let out_rate = output.as_ref().map_or(48_000, |o| o.sample_rate);
+                let resampler = StreamingResampler::new(decoder.sample_rate(), out_rate);
+                dsp.configure(out_rate, 2);
+                dsp.reset();
+
+                self.control.decoder_eof.store(false, Ordering::Release);
+                self.control.playback_drained.store(false, Ordering::Release);
+                self.clock.set_device_rate(out_rate);
+                self.clock.set_base(actual_pos, &self.control);
+
+                let duration_secs = decoder
+                    .duration_secs()
+                    .unwrap_or_else(|| track.duration_secs.max(0) as f64);
+                let is_seekable = decoder.is_seekable();
+
+                let status = if !auto_play {
+                    PlaybackStatus::Paused
+                } else if output.is_some() {
+                    PlaybackStatus::Playing
+                } else {
+                    PlaybackStatus::ReconnectingDevice
+                };
+                self.control
+                    .is_playing
+                    .store(auto_play && output.is_some(), Ordering::Release);
+
+                let codec_tag = match mime_type.as_str() {
+                    "audio/webm" => "OPUS",
+                    "audio/ogg" => "OGG",
+                    "audio/flac" => "FLAC",
+                    "audio/mpeg" => "MP3",
+                    _ => "AAC",
+                };
+                if let Ok(mut m) = self.meta.lock() {
+                    m.status = status;
+                    m.track = Some(*track);
+                    m.duration_secs = duration_secs;
+                    m.is_seekable = is_seekable;
+                    m.stream_label = format!("CACHED • {codec_tag}");
+                }
+
+                if let Some(out) = output.as_ref() {
+                    *last_heartbeat = out.heartbeat();
+                    *last_heartbeat_at = Instant::now();
+                }
+
+                *active = Some(ActiveTrack {
+                    generation,
+                    decoder,
+                    resampler,
+                    decoded_stereo: Vec::with_capacity(4096),
+                    resampled_stereo: Vec::with_capacity(4096),
+                    resampled_offset: 0,
+                    eof_reached: false,
+                    desired_playing: auto_play,
+                    pending_recovery_pos: if output.is_none() {
+                        Some(actual_pos)
+                    } else {
+                        None
+                    },
+                    pending_flush_target: open_flush,
+                });
+                notify_repaint(&self.repaint_cb);
+            }
             WorkerCmd::OpenStream {
                 generation,
                 selection,
+                quality,
                 cancel,
                 start_pos_secs,
                 auto_play,
@@ -943,6 +1144,23 @@ impl WorkerContext {
                 self.control
                     .is_playing
                     .store(auto_play && output.is_some(), Ordering::Release);
+
+                // Quietly persist normal songs into RollingCache for instant 0-network replays
+                // (never caches podcasts or long tracks > 15 min / > 20 MB).
+                if let Some(ref cache) = self.cache
+                    && selection.track.media_type.as_deref() != Some("podcast")
+                {
+                    cache.spawn_background_cache(
+                        &self.rt,
+                        selection.track.id.clone(),
+                        quality,
+                        selection.stream.url.clone(),
+                        selection.stream.mime_type.clone(),
+                        selection.stream.user_agent.clone(),
+                        selection.stream.content_length,
+                        duration_secs.round() as i64,
+                    );
+                }
 
                 if let Ok(mut m) = self.meta.lock() {
                     m.status = status;

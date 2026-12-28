@@ -341,9 +341,10 @@ fn settings_json_is_backward_compatible_and_persists_eq_and_bitrate() {
     let loaded = store.load_app_settings();
     assert_eq!(loaded.eq, EqConfig::default());
     assert_eq!(loaded.preferred_bitrate, BitrateQuality::Normal);
+    assert_eq!(loaded.cache_limit_mb, 200);
     assert_eq!(loaded.piped_instances.as_ref().unwrap().len(), 1);
 
-    // Save Phase 3 custom EQ + Low bitrate and reload
+    // Save Phase 3 custom EQ + Low bitrate + 1 GB cache limit and reload
     let updated = AppSettings {
         piped_instances: loaded.piped_instances,
         eq: EqConfig {
@@ -354,6 +355,7 @@ fn settings_json_is_backward_compatible_and_persists_eq_and_bitrate() {
             anti_clip: true,
         },
         preferred_bitrate: BitrateQuality::Low,
+        cache_limit_mb: 1024,
     };
     store.save_app_settings(&updated).unwrap();
 
@@ -361,4 +363,48 @@ fn settings_json_is_backward_compatible_and_persists_eq_and_bitrate() {
     assert_eq!(reloaded, updated);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rolling_cache_updates_limit_and_detects_cached_audio_file() {
+    use miotune_windows::core::cache::RollingCache;
+
+    let dir = temp_test_dir("rolling_cache_limit");
+    let cache = RollingCache::new(dir.clone(), 200 * 1024 * 1024);
+    assert_eq!(cache.max_bytes(), 200 * 1024 * 1024);
+
+    // Resize live to 500 MB and 1 GB
+    let s500 = cache.set_max_bytes(500 * 1024 * 1024);
+    assert_eq!(s500.max_bytes, 500 * 1024 * 1024);
+    let s1g = cache.set_max_bytes(1024 * 1024 * 1024);
+    assert_eq!(s1g.max_bytes, 1024 * 1024 * 1024);
+
+    // Write a fake valid-header Ogg/Opus cached file (> 4 KB)
+    let key = RollingCache::make_key("dQw4w9WgXcQ", BitrateQuality::Normal);
+    let mut payload = vec![0u8; 8192];
+    payload[0..4].copy_from_slice(b"OggS");
+    fs::write(dir.join(format!("{key}.audio")), &payload).unwrap();
+
+    let found = cache.cached_audio_file("dQw4w9WgXcQ", BitrateQuality::Normal);
+    assert!(found.is_some());
+    let (_, mime) = found.unwrap();
+    assert_eq!(mime, "audio/ogg");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "live network check"]
+async fn live_ytm_home_catalog_returns_shelves_and_trending() {
+    let provider = miotune_windows::core::CompositeProvider::default();
+    let catalog = provider.innertube.get_home_catalog().await;
+    println!(
+        "shelves={} trending={}",
+        catalog.shelves.len(),
+        catalog.trending.len()
+    );
+    for s in &catalog.shelves {
+        println!("  [{}] {} ({} items)", s.strapline, s.title, s.items.len());
+    }
+    assert!(!catalog.shelves.is_empty(), "expected curated YTM Home shelves");
 }

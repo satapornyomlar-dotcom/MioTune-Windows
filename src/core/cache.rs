@@ -135,7 +135,7 @@ struct OnDemandStream {
 ///   and never evicts normal songs from the 200 MB disk cache.
 pub struct RollingCache {
     dir: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     http: Client,
     provider: Option<Arc<CompositeProvider>>,
     mime_types: RwLock<HashMap<String, String>>,
@@ -174,13 +174,82 @@ impl RollingCache {
 
         Self {
             dir,
-            max_bytes,
+            max_bytes: AtomicU64::new(max_bytes.max(50 * 1024 * 1024)),
             http,
             provider,
             mime_types: RwLock::new(HashMap::new()),
             active: RwLock::new(HashMap::new()),
             on_demand: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Acquire)
+    }
+
+    /// Updates the disk cache budget live (e.g. 200 MB / 500 MB / 1 GB) and evicts oldest
+    /// cached tracks immediately if usage exceeds the new limit.
+    pub fn set_max_bytes(&self, new_max_bytes: u64) -> CacheStats {
+        let clamped = new_max_bytes.max(50 * 1024 * 1024);
+        self.max_bytes.store(clamped, Ordering::Release);
+        self.evict_if_needed("");
+        self.stats()
+    }
+
+    /// Returns `(audio_file_path, mime_type)` if the track is already fully cached on disk
+    /// (enabling 0-network, 0-RAM file playback directly in Symphonia).
+    pub fn cached_audio_file(
+        &self,
+        video_id: &str,
+        quality: BitrateQuality,
+    ) -> Option<(PathBuf, String)> {
+        let key = Self::make_key(video_id, quality);
+        let path = self.audio_path(&key);
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() < 4096 {
+            return None;
+        }
+        let mime = detect_mime_from_file(&path)
+            .map(|m| self.remember_mime(&key, m))
+            .unwrap_or_else(|| self.lookup_mime(&key));
+        Some((path, mime))
+    }
+
+    /// Quietly caches a normal track to disk in the background so future plays are instant &
+    /// 0-network. Automatically skips podcasts and long tracks (> 15 min or > 20 MB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_background_cache(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        video_id: String,
+        quality: BitrateQuality,
+        stream_url: String,
+        mime_type: String,
+        user_agent: Option<String>,
+        content_length: Option<u64>,
+        duration_secs: i64,
+    ) {
+        if Self::is_long_track(duration_secs, content_length) {
+            return;
+        }
+        if self.cached_audio_file(&video_id, quality).is_some() {
+            return;
+        }
+        let cache = Arc::clone(self);
+        rt.spawn(async move {
+            let _ = cache
+                .start_progressive(
+                    &video_id,
+                    quality,
+                    &stream_url,
+                    &mime_type,
+                    user_agent.as_deref(),
+                    content_length,
+                    duration_secs,
+                    true,
+                )
+                .await;
+        });
     }
 
     pub fn make_key(video_id: &str, quality: BitrateQuality) -> String {
@@ -1156,7 +1225,7 @@ impl RollingCache {
         CacheStats {
             file_count: entries.len(),
             total_bytes,
-            max_bytes: self.max_bytes,
+            max_bytes: self.max_bytes(),
         }
     }
 
@@ -1209,7 +1278,8 @@ impl RollingCache {
     fn evict_if_needed(&self, protect_key: &str) -> u64 {
         let mut items = self.list_audio_files();
         let mut total: u64 = items.iter().map(|(_, size, _)| *size).sum();
-        if total <= self.max_bytes {
+        let limit = self.max_bytes();
+        if total <= limit {
             return total;
         }
 
@@ -1217,7 +1287,7 @@ impl RollingCache {
         let protect_name = format!("{protect_key}.audio");
 
         for (path, size, _) in items {
-            if total <= self.max_bytes {
+            if total <= limit {
                 break;
             }
             if path.file_name().and_then(|n| n.to_str()) == Some(protect_name.as_str()) {

@@ -11,10 +11,10 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
 use lru::LruCache;
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -26,7 +26,8 @@ pub const MAX_BANNER_DIM: u32 = 256;
 pub const MAX_TEXTURE_CACHE_ENTRIES: usize = 100;
 /// Maximum compressed bytes fetched per thumbnail URL (guards against oversized responses).
 const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CONCURRENT_FETCHES: usize = 4;
+const MAX_CONCURRENT_FETCHES: usize = 8;
+const MAX_RETRY_ATTEMPTS: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageKind {
@@ -140,7 +141,9 @@ pub struct ThumbnailCache {
     generation: u64,
     textures: BoundedLruStore<TextureHandle>,
     in_flight: HashSet<String>,
-    failed: HashSet<String>,
+    /// Tracks `(last_failed_at, attempt_count)` so transient network hiccups retry with backoff
+    /// instead of permanently banning thumbnails for the rest of the session.
+    failed: HashMap<String, (Instant, u8)>,
     tx: mpsc::Sender<ThumbJobResult>,
     rx: mpsc::Receiver<ThumbJobResult>,
 }
@@ -152,8 +155,8 @@ impl ThumbnailCache {
 
     pub fn with_capacity(rt: Handle, capacity: usize) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(8))
-            .user_agent("MioTune/0.1")
+            .timeout(Duration::from_secs(12))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .unwrap_or_else(|_| Client::new());
         let (tx, rx) = mpsc::channel();
@@ -164,7 +167,7 @@ impl ThumbnailCache {
             generation: 0,
             textures: BoundedLruStore::new(capacity),
             in_flight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             tx,
             rx,
         }
@@ -192,6 +195,7 @@ impl ThumbnailCache {
             self.in_flight.remove(&res.key);
             match res.image {
                 Some(color_img) => {
+                    self.failed.remove(&res.key);
                     let handle =
                         ctx.load_texture(res.key.clone(), color_img, TextureOptions::LINEAR);
                     // Evicted TextureHandle (if any) is dropped right here, freeing GPU memory.
@@ -201,7 +205,11 @@ impl ThumbnailCache {
                     if self.failed.len() > 256 {
                         self.failed.clear();
                     }
-                    self.failed.insert(res.key);
+                    let attempts = self
+                        .failed
+                        .get(&res.key)
+                        .map_or(1, |(_, n)| n.saturating_add(1));
+                    self.failed.insert(res.key, (Instant::now(), attempts));
                 }
             }
         }
@@ -214,25 +222,53 @@ impl ThumbnailCache {
         kind: ImageKind,
         ctx: &Context,
     ) -> Option<&TextureHandle> {
-        let trimmed = url.trim();
-        if trimmed.is_empty()
-            || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
-        {
-            return None;
-        }
+        self.get_or_request_with_fallback(url, None, kind, ctx)
+    }
 
-        let cache_key = make_cache_key(trimmed, kind);
+    /// Same as [`Self::get_or_request`], with an optional fallback URL (e.g. `i.ytimg.com/vi/{id}/hqdefault.jpg`)
+    /// tried automatically if the primary thumbnail URL fails or is empty.
+    pub fn get_or_request_with_fallback(
+        &mut self,
+        url: &str,
+        fallback_url: Option<&str>,
+        kind: ImageKind,
+        ctx: &Context,
+    ) -> Option<&TextureHandle> {
+        let primary = url.trim();
+        let fallback = fallback_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        let effective_primary = if primary.starts_with("https://") || primary.starts_with("http://")
+        {
+            Some(primary)
+        } else {
+            None
+        };
+
+        let key_source = effective_primary.or(fallback)?;
+        let cache_key = make_cache_key(key_source, kind);
         if self.textures.contains(&cache_key) {
             return self.textures.get(&cache_key);
         }
 
-        if !self.in_flight.contains(&cache_key) && !self.failed.contains(&cache_key) {
+        if let Some((last_fail, attempts)) = self.failed.get(&cache_key) {
+            if *attempts >= MAX_RETRY_ATTEMPTS {
+                return None;
+            }
+            let cooldown = Duration::from_secs(if *attempts == 1 { 4 } else { 12 });
+            if last_fail.elapsed() < cooldown {
+                return None;
+            }
+        }
+
+        if !self.in_flight.contains(&cache_key) {
             self.in_flight.insert(cache_key.clone());
             let http = self.http.clone();
             let sem = Arc::clone(&self.semaphore);
             let tx = self.tx.clone();
             let ctx_clone = ctx.clone();
-            let req_url = trimmed.to_string();
+            let req_primary = effective_primary.map(|u| optimize_thumbnail_url(u, kind));
+            let req_fallback = fallback.map(ToString::to_string);
             let generation = self.generation;
 
             self.rt.spawn(async move {
@@ -241,7 +277,17 @@ impl ThumbnailCache {
                     Err(_) => return,
                 };
 
-                let image = fetch_and_decode(&http, &req_url, kind).await;
+                let mut image = match req_primary {
+                    Some(ref u) => fetch_and_decode(&http, u, kind).await,
+                    None => None,
+                };
+                if image.is_none()
+                    && let Some(ref fb) = req_fallback
+                    && req_primary.as_deref() != Some(fb.as_str())
+                {
+                    image = fetch_and_decode(&http, fb, kind).await;
+                }
+
                 let _ = tx.send(ThumbJobResult {
                     generation,
                     key: cache_key,
@@ -270,6 +316,22 @@ fn make_cache_key(url: &str, kind: ImageKind) -> String {
         ImageKind::Cover => format!("c:{url}"),
         ImageKind::Banner => format!("b:{url}"),
     }
+}
+
+/// Requests a right-sized JPEG from Google's thumbnail CDN (`yt3`/`lh3.googleusercontent.com`)
+/// instead of downloading oversized `=w544-h544` (140 KB+) assets only to downscale them to 128px.
+fn optimize_thumbnail_url(url: &str, kind: ImageKind) -> String {
+    if !url.contains("googleusercontent.com/") {
+        return url.to_string();
+    }
+    if let Some(eq_idx) = url.rfind("=w") {
+        let target = match kind {
+            ImageKind::Cover => "=w160-h160-l90-rj",
+            ImageKind::Banner => "=w320-h320-l90-rj",
+        };
+        return format!("{}{}", &url[..eq_idx], target);
+    }
+    url.to_string()
 }
 
 async fn fetch_and_decode(http: &Client, url: &str, kind: ImageKind) -> Option<ColorImage> {

@@ -167,6 +167,35 @@ pub struct RadioResponse {
     pub chips: Vec<RadioChip>,
 }
 
+/// Curated playlist or album card parsed from YouTube Music's live Home feed (`FEmusic_home`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomePlaylistCard {
+    /// Playlist ID (`RDCLAK...` / `PL...` / `OLAK...`) or Album browse ID (`MPREb_...`).
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+    pub is_album: bool,
+}
+
+/// A horizontal YouTube Music Home shelf (e.g. `THE HITS OF 2026` / `This year in music`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeShelf {
+    pub title: String,
+    pub strapline: String,
+    pub items: Vec<HomePlaylistCard>,
+}
+
+/// Combined real-time YouTube Music Home catalog (curated playlist carousels + trending songs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeCatalog {
+    pub shelves: Vec<HomeShelf>,
+    pub trending: Vec<Track>,
+}
+
 /// Selected audio-only stream metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

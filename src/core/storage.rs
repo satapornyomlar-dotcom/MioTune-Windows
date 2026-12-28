@@ -55,8 +55,24 @@ pub struct SavedPlaylist {
     pub tracks: Vec<Track>,
 }
 
+pub const CACHE_LIMIT_PRESETS_MB: &[u64] = &[200, 500, 1024];
+pub const DEFAULT_CACHE_LIMIT_MB: u64 = 200;
+
+fn default_cache_limit_mb() -> u64 {
+    DEFAULT_CACHE_LIMIT_MB
+}
+
+pub fn sanitize_cache_limit_mb(mb: u64) -> u64 {
+    match mb {
+        200 | 500 | 1024 => mb,
+        _ if mb >= 768 => 1024,
+        _ if mb >= 350 => 500,
+        _ => 200,
+    }
+}
+
 /// Application settings persisted in `settings.json` (forward-compatible with defaults).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +81,19 @@ pub struct AppSettings {
     pub eq: EqConfig,
     #[serde(default)]
     pub preferred_bitrate: BitrateQuality,
+    #[serde(default = "default_cache_limit_mb")]
+    pub cache_limit_mb: u64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            piped_instances: None,
+            eq: EqConfig::default(),
+            preferred_bitrate: BitrateQuality::default(),
+            cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+        }
+    }
 }
 
 /// Overlay configuration persisted in `overlay_config.json` (100% compatible with legacy MioTune).
@@ -287,7 +316,7 @@ impl LocalStore {
         save_overlay_config(&self.dir, cfg)
     }
 
-    pub fn record_play(&self, track: Track) -> Result<(), CoreError> {
+    pub fn record_play(&self, mut track: Track) -> Result<(), CoreError> {
         let _guard = self
             .lock
             .lock()
@@ -296,6 +325,15 @@ impl LocalStore {
         let now = now_ms();
 
         if let Some(existing) = entries.iter_mut().find(|e| e.track.id == track.id) {
+            if track.duration_secs <= 0 && existing.track.duration_secs > 0 {
+                track.duration_secs = existing.track.duration_secs;
+            }
+            if track.artist_id.is_none() && existing.track.artist_id.is_some() {
+                track.artist_id = existing.track.artist_id.clone();
+            }
+            if track.thumbnail.trim().is_empty() && !existing.track.thumbnail.trim().is_empty() {
+                track.thumbnail = existing.track.thumbnail.clone();
+            }
             existing.play_count = existing.play_count.saturating_add(1);
             existing.last_played_ms = now;
             existing.track = track;
@@ -312,6 +350,58 @@ impl LocalStore {
         entries.truncate(MAX_HISTORY_ITEMS);
 
         self.write_json_unlocked(&self.history_path(), &entries)
+    }
+
+    /// Backfills a missing (`<= 0`) `duration_secs` across `history.json`, `liked.json`, and
+    /// `playlists.json` once the audio engine learns the true stream duration.
+    pub fn update_track_duration(&self, track_id: &str, duration_secs: i64) -> Result<(), CoreError> {
+        if track_id.trim().is_empty() || duration_secs <= 0 {
+            return Ok(());
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut history = self.read_history_unlocked();
+        let mut hist_dirty = false;
+        for entry in &mut history {
+            if entry.track.id == track_id && entry.track.duration_secs <= 0 {
+                entry.track.duration_secs = duration_secs;
+                hist_dirty = true;
+            }
+        }
+        if hist_dirty {
+            let _ = self.write_json_unlocked(&self.history_path(), &history);
+        }
+
+        let mut liked = self.read_liked_unlocked();
+        let mut liked_dirty = false;
+        for t in &mut liked {
+            if t.id == track_id && t.duration_secs <= 0 {
+                t.duration_secs = duration_secs;
+                liked_dirty = true;
+            }
+        }
+        if liked_dirty {
+            let _ = self.write_json_unlocked(&self.liked_path(), &liked);
+        }
+
+        let mut playlists = self.read_playlists_unlocked();
+        let mut pl_dirty = false;
+        for pl in &mut playlists {
+            for t in &mut pl.tracks {
+                if t.id == track_id && t.duration_secs <= 0 {
+                    t.duration_secs = duration_secs;
+                    pl_dirty = true;
+                }
+            }
+        }
+        if pl_dirty {
+            let _ = self.write_json_unlocked(&self.playlists_path(), &playlists);
+        }
+
+        Ok(())
     }
 
     pub fn get_top_tracks(&self, limit: usize) -> Vec<Track> {

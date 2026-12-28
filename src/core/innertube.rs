@@ -1,7 +1,7 @@
 use crate::core::{
     AlbumPage, AlbumSummary, ArtistPage, ArtistSummary, AudioStreamInfo, BitrateQuality,
-    CoreError, ImportedPlaylist, MusicProvider, RadioChip, RadioResponse, SearchResponse,
-    StreamSelection, Track,
+    CoreError, HomeCatalog, HomePlaylistCard, HomeShelf, ImportedPlaylist, MusicProvider,
+    RadioChip, RadioResponse, SearchResponse, StreamSelection, Track,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -450,22 +450,85 @@ impl InnerTubeClient {
 
     /// Fetches Trending / Popular songs in Thailand from YouTube Music Home (`FEmusic_home`).
     pub async fn get_home_trending(&self) -> Vec<Track> {
+        self.get_home_catalog().await.trending
+    }
+
+    /// Fetches real-time YouTube Music Home curated playlist shelves (e.g. "This year in music",
+    /// "All Time Hits", "Featured playlists for you", "New releases") plus trending songs by
+    /// browsing `FEmusic_home` and following up to 2 continuation pages.
+    pub async fn get_home_catalog(&self) -> HomeCatalog {
+        let mut catalog = HomeCatalog::default();
+        let mut seen_shelves: HashSet<String> = HashSet::new();
+        let mut seen_tracks: HashSet<String> = HashSet::new();
+
         let body = json!({
             "context": Self::ytm_context(),
             "browseId": "FEmusic_home"
         });
 
-        let Ok(val) = self
+        let Ok(first_val) = self
             .post_json(YTM_API_BASE, "browse", body, WEB_UA, None, true)
             .await
         else {
-            return Vec::new();
+            return catalog;
         };
 
-        let mut tracks = Vec::new();
-        let mut seen = HashSet::new();
-        collect_ytm_songs(&val, &mut tracks, &mut seen, 20);
-        tracks
+        let session_vd = first_val
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        collect_home_shelves(&first_val, &mut catalog.shelves, &mut seen_shelves, 6);
+        collect_ytm_songs(&first_val, &mut catalog.trending, &mut seen_tracks, 20);
+
+        let mut next_token = extract_home_continuation(&first_val);
+        let mut pages_followed = 0usize;
+        while let Some(token) = next_token {
+            if pages_followed >= 3 || catalog.shelves.len() >= 6 {
+                break;
+            }
+            pages_followed += 1;
+            let cont_body = json!({
+                "context": Self::ytm_context(),
+                "continuation": token
+            });
+            let Ok(page_val) = self
+                .post_json(
+                    YTM_API_BASE,
+                    "browse",
+                    cont_body,
+                    WEB_UA,
+                    session_vd.as_deref(),
+                    true,
+                )
+                .await
+            else {
+                break;
+            };
+            collect_home_shelves(&page_val, &mut catalog.shelves, &mut seen_shelves, 6);
+            if catalog.trending.len() < 20 {
+                collect_ytm_songs(&page_val, &mut catalog.trending, &mut seen_tracks, 20);
+            }
+            next_token = extract_home_continuation(&page_val);
+        }
+
+        // Prioritize flagship editorial shelves (like "This year in music", "All Time Hits",
+        // "Featured playlists", "New releases") near the top while keeping live order otherwise.
+        catalog.shelves.sort_by_key(|s| {
+            let t = s.title.to_ascii_lowercase();
+            if t.contains("this year") || t.contains("hits of") {
+                0
+            } else if t.contains("featured") || t.contains("all time") || t.contains("top") {
+                1
+            } else if t.contains("new release") || t.contains("chart") || t.contains("mood") {
+                2
+            } else {
+                3
+            }
+        });
+
+        catalog
     }
 
     /// Official YouTube Music search restricted to Live / Acoustic / Concert videos.
@@ -2693,6 +2756,155 @@ pub(crate) fn parse_duration_str(s: &str) -> Option<i64> {
     }
 }
 
+pub(crate) fn extract_home_continuation(val: &Value) -> Option<String> {
+    let cont_arrays = [
+        val.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/continuations"),
+        val.pointer("/continuationContents/sectionListContinuation/continuations"),
+    ];
+    for arr_opt in cont_arrays {
+        if let Some(arr) = arr_opt.and_then(Value::as_array) {
+            for item in arr {
+                if let Some(tok) = item
+                    .pointer("/nextContinuationData/continuation")
+                    .and_then(Value::as_str)
+                    && !tok.is_empty()
+                {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn collect_home_shelves(
+    val: &Value,
+    out: &mut Vec<HomeShelf>,
+    seen_titles: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicCarouselShelfRenderer") {
+                let header = shelf
+                    .pointer("/header/musicCarouselShelfBasicHeaderRenderer")
+                    .or_else(|| shelf.pointer("/header/musicImmersiveHeaderRenderer"));
+                let title = header
+                    .and_then(|h| extract_text(h.get("title")))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let strapline = header
+                    .and_then(|h| extract_text(h.get("strapline")))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+
+                let title_key = title.to_ascii_lowercase();
+                if !title.is_empty()
+                    && !seen_titles.contains(&title_key)
+                    && let Some(contents) = shelf.get("contents").and_then(Value::as_array)
+                {
+                    let mut items = Vec::new();
+                    let mut seen_ids = HashSet::new();
+                    for entry in contents {
+                        if items.len() >= 14 {
+                            break;
+                        }
+                        if let Some(card_val) = entry.get("musicTwoRowItemRenderer")
+                            && let Some(card) = parse_home_playlist_card(card_val)
+                            && seen_ids.insert(card.id.clone())
+                        {
+                            items.push(card);
+                        }
+                    }
+                    if !items.is_empty() {
+                        seen_titles.insert(title_key);
+                        out.push(HomeShelf {
+                            title,
+                            strapline,
+                            items,
+                        });
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_home_shelves(child, out, seen_titles, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_home_shelves(child, out, seen_titles, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_home_playlist_card(item: &Value) -> Option<HomePlaylistCard> {
+    let title = extract_text(item.get("title"))?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let subtitle = extract_text(item.get("subtitle"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let thumbnail = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let overlay_playlist_id = item
+        .pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchPlaylistEndpoint/playlistId")
+        .or_else(|| {
+            item.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/playlistId")
+        })
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let (id, is_album) = if browse_id.starts_with("MPREb_") {
+        (browse_id.to_string(), true)
+    } else if let Some(stripped) = browse_id.strip_prefix("VL")
+        && !stripped.is_empty()
+    {
+        (stripped.to_string(), false)
+    } else if !overlay_playlist_id.is_empty() {
+        (overlay_playlist_id.to_string(), false)
+    } else {
+        return None;
+    };
+
+    Some(HomePlaylistCard {
+        id,
+        title,
+        subtitle,
+        thumbnail,
+        is_album,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2817,6 +3029,83 @@ mod tests {
         assert_eq!(track.artist_id.as_deref(), Some("UC1234567890"));
         assert_eq!(track.duration_secs, 252);
         assert_eq!(track.plays.as_deref(), Some("10M plays"));
+    }
+
+    #[test]
+    fn innertube_parses_home_carousel_shelves_and_continuation() {
+        let sample = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "strapline": { "runs": [{ "text": "THE HITS OF 2026" }] },
+                                                    "title": { "runs": [{ "text": "This year in music" }] }
+                                                }
+                                            },
+                                            "contents": [
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "K-Pop Hits 2026" }] },
+                                                        "subtitle": { "runs": [{ "text": "IVE, RESCENE, KiiiKiii" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "VLRDCLAK5uy_kpop2026" }
+                                                        },
+                                                        "thumbnailRenderer": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": { "thumbnails": [{ "url": "https://lh3.googleusercontent.com/kpop" }] }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "New Album" }] },
+                                                        "subtitle": { "runs": [{ "text": "Album • Artist" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "MPREb_album123" }
+                                                        },
+                                                        "thumbnailRenderer": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": { "thumbnails": [{ "url": "https://lh3.googleusercontent.com/alb" }] }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "NEXT_TOKEN_ABC" }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        assert_eq!(
+            extract_home_continuation(&sample).as_deref(),
+            Some("NEXT_TOKEN_ABC")
+        );
+        let mut shelves = Vec::new();
+        let mut seen = HashSet::new();
+        collect_home_shelves(&sample, &mut shelves, &mut seen, 6);
+        assert_eq!(shelves.len(), 1);
+        assert_eq!(shelves[0].strapline, "THE HITS OF 2026");
+        assert_eq!(shelves[0].title, "This year in music");
+        assert_eq!(shelves[0].items.len(), 2);
+        assert_eq!(shelves[0].items[0].id, "RDCLAK5uy_kpop2026");
+        assert!(!shelves[0].items[0].is_album);
+        assert_eq!(shelves[0].items[1].id, "MPREb_album123");
+        assert!(shelves[0].items[1].is_album);
     }
 }
 

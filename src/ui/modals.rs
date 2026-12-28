@@ -7,8 +7,8 @@ use crate::audio::{EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, EqConfig, EqPreset};
 use crate::core::importer::{ImportTarget, PlaylistImportResult};
 use crate::core::spotify::ImportProgressEvent;
 use crate::core::storage::{
-    DEFAULT_OVERLAY_SHORTCUT, MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY, OverlayConfig,
-    SavedPlaylist,
+    CACHE_LIMIT_PRESETS_MB, DEFAULT_OVERLAY_SHORTCUT, MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY,
+    OverlayConfig, SavedPlaylist,
 };
 use crate::core::updater::{ReleaseUpdateInfo, UpdateDownloadProgress};
 use crate::core::Track;
@@ -40,6 +40,7 @@ pub enum ModalAction {
         shortcut: String,
     },
     SetOverlayOpacity(u8),
+    SetCacheLimitMb(u64),
     ClearAudioCache,
     SavePipedInstances(String),
     StartLinkImport {
@@ -111,12 +112,18 @@ pub struct SettingsModalState {
     pub update_status_msg: Option<String>,
     pub piped_instances_text: String,
     pub piped_feedback: Option<Result<String, String>>,
+    pub cache_limit_mb: u64,
     pub cache_summary: String,
     pub show_advanced: bool,
 }
 
 impl SettingsModalState {
-    pub fn from_config(cfg: &OverlayConfig, eq: EqConfig, instances: &[String]) -> Self {
+    pub fn from_config(
+        cfg: &OverlayConfig,
+        eq: EqConfig,
+        cache_limit_mb: u64,
+        instances: &[String],
+    ) -> Self {
         Self {
             open: false,
             overlay_enabled: cfg.enabled,
@@ -132,7 +139,8 @@ impl SettingsModalState {
             update_status_msg: None,
             piped_instances_text: instances.join("\n"),
             piped_feedback: None,
-            cache_summary: "0.0 MB / 200 MB (0 tracks)".to_string(),
+            cache_limit_mb,
+            cache_summary: format!("0.0 MB / {cache_limit_mb} MB (0 tracks)"),
             show_advanced: false,
         }
     }
@@ -853,7 +861,7 @@ pub fn render_settings_modal(
                 ui.separator();
                 ui.add_space(10.0);
 
-                // 2. Rolling Audio Cache
+                // 3. Rolling Audio Cache (200 MB / 500 MB / 1 GB selector, placed above App Updates)
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
@@ -874,12 +882,55 @@ pub fn render_settings_modal(
                         }
                     });
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Cache Limit")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    for &preset_mb in CACHE_LIMIT_PRESETS_MB {
+                        let active = state.cache_limit_mb == preset_mb;
+                        let label = if preset_mb >= 1024 {
+                            format!("{} GB", preset_mb / 1024)
+                        } else {
+                            format!("{preset_mb} MB")
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(11.5)
+                                .strong()
+                                .color(if active { BG_PRIMARY } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if active {
+                            TEXT_PRIMARY
+                        } else {
+                            BG_SURFACE_ELEVATED
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(13))
+                        .min_size(vec2(64.0, 24.0));
+                        if ui.add(btn).clicked() && state.cache_limit_mb != preset_mb {
+                            state.cache_limit_mb = preset_mb;
+                            actions.push(ModalAction::SetCacheLimitMb(preset_mb));
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Caches normal songs on disk for instant 0-network replays (skips podcasts & long tracks).")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
 
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(10.0);
 
-                // 4. Native App Updates (GitHub Releases)
+                // 4. Native App Updates (GitHub Releases — positioned right below Rolling Audio Cache)
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
