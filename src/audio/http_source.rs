@@ -9,8 +9,8 @@ use lru::LruCache;
 use reqwest::Client;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -24,6 +24,19 @@ pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 6;
 const MAX_SINGLE_FETCH_BYTES: usize = 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_RETRIES: usize = 3;
+
+/// Shared HTTP client for all [`HttpMediaSource`] instances so consecutive tracks reuse
+/// keep-alive TCP/TLS connections instead of paying a fresh handshake on every track switch.
+fn shared_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 /// Thread-safe, race-free cancellation token that wakes in-flight async HTTP requests immediately.
 #[derive(Default)]
@@ -168,10 +181,7 @@ impl HttpMediaSource {
             1
         };
 
-        let http = Client::builder()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let http = shared_http_client().clone();
 
         let mut source = Self {
             rt,
@@ -317,7 +327,10 @@ impl HttpMediaSource {
             self.fetch_count += 1;
 
             let fetch_result = self.rt.block_on(async move {
-                let mut req = http.get(&url).header("Range", &range_header);
+                let mut req = http
+                    .get(&url)
+                    .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                    .header("Range", &range_header);
                 if let Some(ref ua_val) = ua {
                     req = req.header("User-Agent", ua_val);
                 }

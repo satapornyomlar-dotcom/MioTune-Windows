@@ -176,7 +176,14 @@ fn lazy_cjk_font_skips_msyh_at_startup_and_loads_once_on_first_cjk() {
     assert!(mgr.is_cjk_loaded());
     assert!(mgr.font_definitions().font_data.contains_key("ms_yahei_cjk"));
 
-    // Subsequent CJK strings must NOT rebuild or reload
+    // Subsequent Chinese/Japanese strings must NOT rebuild or reload msyh.ttc
     assert!(!mgr.ensure_cjk_for_text("YOASOBI - アイドル", None));
     assert!(!mgr.ensure_cjk_for_iter(["夜に駆ける", "稻香"], None));
+    assert!(!mgr.is_korean_loaded());
+
+    // First Korean string triggers one-shot lazy load of malgun.ttf
+    assert!(mgr.ensure_cjk_for_text("작은 것들을 위한 시 (Boy with Luv)", None));
+    assert!(mgr.is_korean_loaded());
+    assert!(mgr.font_definitions().font_data.contains_key("malgun_gothic_kr"));
+    assert!(!mgr.ensure_cjk_for_text("아이유 - 밤편지", None));
 }

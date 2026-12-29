@@ -270,8 +270,10 @@ impl AudioDecoderSession {
 
         let time = Time::try_from_secs_f64(clamped).unwrap_or(Time::ZERO);
 
+        // Prefer Coarse seek first so HTTP Range streams jump directly to the nearest keyframe/cue
+        // in 1-2 requests instead of scanning multiple network chunks for sample-accurate positioning.
         let seeked = match self.format.seek(
-            SeekMode::Accurate,
+            SeekMode::Coarse,
             SeekTo::Time {
                 time,
                 track_id: Some(self.track_id),
@@ -284,7 +286,7 @@ impl AudioDecoderSession {
             Err(_) => self
                 .format
                 .seek(
-                    SeekMode::Coarse,
+                    SeekMode::Accurate,
                     SeekTo::Time {
                         time,
                         track_id: Some(self.track_id),

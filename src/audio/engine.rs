@@ -371,26 +371,35 @@ impl AudioEngine {
             return;
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let clamped = if let Ok(mut m) = self.meta.lock() {
+        let (clamped, is_loading) = if let Ok(mut m) = self.meta.lock() {
             let max_dur = m.duration_secs.max(0.0);
             let target = if max_dur > 0.0 {
                 target_secs.clamp(0.0, max_dur)
             } else {
                 target_secs.max(0.0)
             };
-            if matches!(m.status, PlaybackStatus::Loading) {
+            // Optimistically update the playback clock immediately so the seek bar stays where
+            // the user dropped it instead of snapping back while the worker fetches Range chunks.
+            self.clock.set_base(target, &self.control);
+            let loading = matches!(m.status, PlaybackStatus::Loading);
+            if loading {
                 m.pending_seek = Some((generation, target));
-                self.clock.set_base(target, &self.control);
             }
-            target
+            (target, loading)
         } else {
-            target_secs.max(0.0)
+            let target = target_secs.max(0.0);
+            self.clock.set_base(target, &self.control);
+            (target, false)
         };
 
-        let _ = self.cmd_tx.send(WorkerCmd::Seek {
-            generation,
-            target_secs: clamped,
-        });
+        // While Loading, `OpenStream` / `OpenCachedFile` will consume `m.pending_seek` directly.
+        // Avoid queueing a duplicate `WorkerCmd::Seek` that would trigger a second seek right after open.
+        if !is_loading {
+            let _ = self.cmd_tx.send(WorkerCmd::Seek {
+                generation,
+                target_secs: clamped,
+            });
+        }
         notify_repaint(&self.repaint_cb);
     }
 
@@ -1018,13 +1027,19 @@ impl WorkerContext {
                     _ => "AAC",
                 };
                 let track_val = *track;
-                if let Ok(mut m) = self.meta.lock() {
+                let late_seek = if let Ok(mut m) = self.meta.lock() {
                     m.status = status;
                     m.track = Some(track_val.clone());
                     m.duration_secs = duration_secs;
                     m.is_seekable = is_seekable;
                     m.stream_label = format!("CACHED • {codec_tag}");
-                }
+                    m.pending_seek
+                        .take()
+                        .filter(|(g, _)| *g == generation)
+                        .map(|(_, pos)| pos)
+                } else {
+                    None
+                };
 
                 if let Some(out) = output.as_ref() {
                     *last_heartbeat = out.heartbeat();
@@ -1050,6 +1065,9 @@ impl WorkerContext {
                     },
                     pending_flush_target: open_flush,
                 });
+                if let Some(late_pos) = late_seek {
+                    self.handle_seek(active, output, dsp, generation, late_pos);
+                }
                 notify_repaint(&self.repaint_cb);
             }
             WorkerCmd::OpenStream {
@@ -1235,7 +1253,7 @@ impl WorkerContext {
                 }
 
                 let track_val = selection.track;
-                if let Ok(mut m) = self.meta.lock() {
+                let late_seek = if let Ok(mut m) = self.meta.lock() {
                     m.status = status;
                     m.track = Some(track_val.clone());
                     m.duration_secs = duration_secs;
@@ -1245,7 +1263,13 @@ impl WorkerContext {
                         selection.stream.codec.to_ascii_uppercase(),
                         selection.stream.quality_label
                     );
-                }
+                    m.pending_seek
+                        .take()
+                        .filter(|(g, _)| *g == generation)
+                        .map(|(_, pos)| pos)
+                } else {
+                    None
+                };
 
                 if let Some(out) = output.as_ref() {
                     *last_heartbeat = out.heartbeat();
@@ -1271,6 +1295,10 @@ impl WorkerContext {
                     },
                     pending_flush_target: open_flush,
                 });
+
+                if let Some(late_pos) = late_seek {
+                    self.handle_seek(active, output, dsp, generation, late_pos);
+                }
 
                 notify_repaint(&self.repaint_cb);
             }

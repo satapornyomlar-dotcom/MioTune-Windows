@@ -2,6 +2,7 @@
 //! working-set RAM trimming, dark titlebar, and native CSV file picker.
 
 pub mod hotkeys;
+pub mod instance;
 pub mod overlay;
 pub mod tray;
 
@@ -26,6 +27,7 @@ pub enum PlatformEvent {
         focus_search: bool,
         overlay_browse: bool,
     },
+    ActivateMainWindow,
     HideMainWindowToTray,
     ToggleMainWindow,
     Quit,
@@ -81,6 +83,36 @@ pub fn is_window_pos_on_screen(x: f32, y: f32, width: f32, height: f32) -> bool 
     {
         let _ = (width, height);
         true
+    }
+}
+
+/// Restores and brings an existing MioTune main window to the foreground (e.g. when a second
+/// launch signals the running instance while it is minimized or hidden in the System Tray).
+pub fn focus_main_window_hwnd(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+        #[allow(unsafe_code)]
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
     }
 }
 

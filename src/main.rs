@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use miotune_windows::core::storage::{LocalStore, default_data_dir};
+use miotune_windows::platform::instance::SingleInstanceGuard;
 use miotune_windows::platform::is_window_pos_on_screen;
 use miotune_windows::ui::MioTuneApp;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    let Some(instance_guard) = SingleInstanceGuard::acquire() else {
+        return Ok(());
+    };
+
     let saved_settings = LocalStore::new(default_data_dir()).load_app_settings();
 
     let (init_w, init_h, init_pos, init_max) = match saved_settings.window {
@@ -64,6 +69,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "MioTune",
         options,
-        Box::new(|cc| Ok(Box::new(MioTuneApp::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(MioTuneApp::new_with_instance_guard(
+                cc,
+                Some(instance_guard),
+            )))
+        }),
     )
 }

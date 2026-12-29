@@ -36,12 +36,16 @@ jobs:
           } else {
             throw "Could not parse version from Cargo.toml"
           }
+          $expectedTag = "v$pkgVer"
           $tag = if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
             "${{ github.ref_name }}"
           } elseif ("${{ inputs.tag }}" -ne "") {
             "${{ inputs.tag }}"
           } else {
-            "v$pkgVer"
+            $expectedTag
+          }
+          if ($tag -ne $expectedTag) {
+            throw "Release tag '$tag' does not match Cargo.toml version '$pkgVer' (expected '$expectedTag'). Bump Cargo.toml before releasing."
           }
           Write-Host "Package version: $pkgVer | Release tag: $tag"
           "version=$pkgVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append

@@ -43,10 +43,12 @@ use crate::core::{
     SearchResponse, Track,
 };
 use crate::platform::hotkeys::HotkeyController;
+use crate::platform::instance::SingleInstanceGuard;
 use crate::platform::overlay::{OverlayController, OverlayPlaylistItem, OverlaySyncPayload};
 use crate::platform::tray::SystemTrayHandle;
 use crate::platform::{
-    PlatformEvent, enable_dark_titlebar, pick_csv_file_dialog, trim_working_set_once,
+    PlatformEvent, enable_dark_titlebar, focus_main_window_hwnd, pick_csv_file_dialog,
+    trim_working_set_once,
 };
 use crate::ui::fonts::SystemFontManager;
 use crate::ui::icons::{
@@ -71,8 +73,10 @@ use egui::{
     Align, Color32, CornerRadius, Frame, Key, Layout, Margin, Modifiers, PopupCloseBehavior,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2, pos2, vec2,
 };
+use lru::LruCache;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -81,6 +85,7 @@ use tokio::runtime::Runtime;
 
 const LIKED_PLAYLIST_ID: &str = "__liked__";
 const SEARCH_CACHE_TTL_SECS: u64 = 300;
+const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 const HOME_AUTO_REFRESH_TTL_SECS: u64 = 30 * 60;
 const HOME_MANUAL_REFRESH_COOLDOWN_SECS: u64 = 5;
 const SUGGEST_DEBOUNCE_MS: u64 = 120;
@@ -256,7 +261,7 @@ pub struct MioTuneApp {
     search_loading: bool,
     search_error: Option<String>,
     search_results: Option<SearchResponse>,
-    search_cache: HashMap<String, (Instant, SearchResponse)>,
+    search_cache: LruCache<String, (Instant, SearchResponse)>,
     suggestions: Vec<String>,
     active_suggestion_idx: Option<usize>,
     suggestions_open: bool,
@@ -361,10 +366,18 @@ pub struct MioTuneApp {
     pending_resume_track: Option<(Track, f64)>,
     last_session_save: Instant,
     session_dirty: bool,
+    _instance_guard: Option<SingleInstanceGuard>,
 }
 
 impl MioTuneApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_instance_guard(cc, None)
+    }
+
+    pub fn new_with_instance_guard(
+        cc: &eframe::CreationContext<'_>,
+        mut instance_guard: Option<SingleInstanceGuard>,
+    ) -> Self {
         apply_miotune_theme(&cc.egui_ctx);
         // Startup loads ONLY segoeui.ttf + leelawui.ttf (msyh.ttc loads lazily on first CJK text!)
         let fonts = SystemFontManager::init(&cc.egui_ctx);
@@ -435,6 +448,9 @@ impl MioTuneApp {
         }
 
         let overlay_cfg = store.load_overlay_config();
+        if let Some(ref mut guard) = instance_guard {
+            guard.start_activation_listener(platform_tx.clone(), Arc::clone(&wake_cb));
+        }
         let tray = SystemTrayHandle::new(platform_tx.clone(), Arc::clone(&wake_cb)).ok();
         let hotkeys = HotkeyController::new(
             overlay_cfg.enabled,
@@ -605,7 +621,7 @@ impl MioTuneApp {
             search_loading: false,
             search_error: None,
             search_results: None,
-            search_cache: HashMap::new(),
+            search_cache: LruCache::new(NonZeroUsize::new(SEARCH_CACHE_MAX_ENTRIES).unwrap()),
             suggestions: Vec::new(),
             active_suggestion_idx: None,
             suggestions_open: false,
@@ -699,7 +715,14 @@ impl MioTuneApp {
             pending_resume_track,
             last_session_save: Instant::now(),
             session_dirty: false,
+            _instance_guard: instance_guard,
         };
+
+        // Scan restored session track + library metadata so CJK/Korean fonts load immediately if visible
+        if let Some((ref track, _)) = app.pending_resume_track.clone() {
+            app.scan_cjk_text(&track.title, &cc.egui_ctx);
+            app.scan_cjk_text(&track.artist, &cc.egui_ctx);
+        }
 
         // Load real-time YouTube Music Home curated playlists, Trending & Recommended on startup
         app.request_home_catalog(&cc.egui_ctx);
@@ -925,7 +948,7 @@ impl MioTuneApp {
                 let q = self.search_query.trim().to_ascii_lowercase();
                 if !q.is_empty() {
                     let key = format!("{}:{}", self.search_mode.as_str(), q);
-                    self.search_cache.remove(&key);
+                    self.search_cache.pop(&key);
                     self.trigger_search(ctx);
                 }
             }
@@ -1299,8 +1322,7 @@ impl MioTuneApp {
             .play_track_with_bitrate(active_track.clone(), effective_quality);
         self.last_overlay_fp = None;
 
-        // Legacy MioTune `populateUpNextAndPrefetch` algorithm:
-        // Auto-populates YouTube Music Radio (preferring "Popular" chip) / Live / Podcast Up Next
+        // Auto-populates YouTube Music Radio (default seed-matched mix) / Live / Podcast Up Next
         // whenever upcoming tracks run low — never pollutes Playlist / Liked / Album queues!
         self.populate_up_next_if_needed(&active_track, ctx);
 
@@ -1399,42 +1421,22 @@ impl MioTuneApp {
                 self.radio_seed_video_id = Some(track.id.clone());
                 self.radio_playlist_id = None;
                 let active_params = self.active_radio_chip_params.clone();
-                let prefer_popular = active_params.is_none() && upcoming == 0;
                 let provider = Arc::clone(&self.provider);
                 let tx = self.radio_tx.clone();
                 let ctx_clone = ctx.clone();
                 let seed_id = track.id.clone();
 
                 self.rt.spawn(async move {
-                    let mut response = provider
+                    let response = provider
                         .innertube
                         .get_radio(Some(&seed_id), None, active_params.as_deref())
                         .await;
-                    let mut selected_chip_params = active_params;
-
-                    // Legacy MioTune algorithm: on fresh song radio, prefer the "Popular" chip!
-                    if prefer_popular
-                        && let Some(pop_chip) = response
-                            .chips
-                            .iter()
-                            .find(|c| c.label.eq_ignore_ascii_case("popular"))
-                            .cloned()
-                    {
-                        let pop_resp = provider
-                            .innertube
-                            .get_radio(Some(&seed_id), None, Some(&pop_chip.params))
-                            .await;
-                        if !pop_resp.tracks.is_empty() {
-                            response.tracks = pop_resp.tracks;
-                            selected_chip_params = Some(pop_chip.params);
-                        }
-                    }
 
                     let _ = tx.send(RadioCompleted {
                         generation,
                         kind: RadioRequestKind::PopulateUpNext(seed_id),
                         response,
-                        selected_chip_params,
+                        selected_chip_params: active_params,
                     });
                     ctx_clone.request_repaint();
                 });
@@ -1887,15 +1889,18 @@ impl MioTuneApp {
         }
     }
 
-    fn seek_or_update_resume(&mut self, target_secs: f64) {
+    fn seek_or_update_resume(&mut self, target_secs: f64, ctx: &egui::Context) {
         self.dragging_seek_secs = None;
-        if let Some((ref track, ref mut pos)) = self.pending_resume_track {
-            *pos = target_secs.max(0.0);
-            let effective_quality = resolve_effective_bitrate(self.user_bitrate_pref, track);
+        let target = target_secs.max(0.0);
+        if let Some((track, _)) = self.pending_resume_track.take() {
+            self.scan_cjk_text(&track.title, ctx);
+            self.scan_cjk_text(&track.artist, ctx);
+            let effective_quality = resolve_effective_bitrate(self.user_bitrate_pref, &track);
             self.audio
-                .restore_paused_state(track.clone(), *pos, effective_quality);
+                .play_track_at(track.clone(), effective_quality, target, true);
+            self.populate_up_next_if_needed(&track, ctx);
         } else {
-            self.audio.seek(target_secs);
+            self.audio.seek(target);
         }
         self.last_overlay_fp = None;
         self.session_dirty = true;
@@ -2002,7 +2007,7 @@ impl MioTuneApp {
                     self.play_next_track(true, ctx);
                 }
                 PlatformEvent::Seek(secs) => {
-                    self.seek_or_update_resume(secs);
+                    self.seek_or_update_resume(secs, ctx);
                 }
                 PlatformEvent::SetVolume(v) => {
                     let clamped = v.clamp(0.0, 1.0);
@@ -2060,6 +2065,12 @@ impl MioTuneApp {
                 } => {
                     self.show_main_window(ctx, focus_search, overlay_browse, true);
                 }
+                PlatformEvent::ActivateMainWindow => {
+                    self.show_main_window(ctx, false, false, false);
+                    if let Some(hwnd) = self.main_hwnd {
+                        focus_main_window_hwnd(hwnd);
+                    }
+                }
                 PlatformEvent::HideMainWindowToTray => {
                     self.hide_to_tray(ctx, false, false);
                 }
@@ -2106,11 +2117,8 @@ impl MioTuneApp {
                         self.search_mode.as_str(),
                         done.query.to_ascii_lowercase()
                     );
-                    if self.search_cache.len() > 64 {
-                        self.search_cache.clear();
-                    }
                     self.search_cache
-                        .insert(cache_key, (Instant::now(), resp.clone()));
+                        .put(cache_key, (Instant::now(), resp.clone()));
                     self.search_error = None;
                     self.search_results = Some(resp);
                 }
@@ -5874,14 +5882,14 @@ impl MioTuneApp {
                 if seek_resp.dragged() {
                     self.dragging_seek_secs = Some(target);
                 } else if seek_resp.clicked() {
-                    self.seek_or_update_resume(target);
+                    self.seek_or_update_resume(target, &ctx);
                 }
             }
         }
         if seek_resp.drag_stopped()
             && let Some(target) = self.dragging_seek_secs.take()
         {
-            self.seek_or_update_resume(target);
+            self.seek_or_update_resume(target, &ctx);
         }
 
         // Optional status strip for error / WASAPI device hot-swap recovery
@@ -6199,8 +6207,7 @@ impl MioTuneApp {
                         }
                         if back_resp.on_hover_text("Rewind 15 seconds").clicked() && has_track {
                             let target = (snap.position_secs - 15.0).max(0.0);
-                            self.audio.seek(target);
-                            self.last_overlay_fp = None;
+                            self.seek_or_update_resume(target, &ctx);
                         }
 
                         let fwd_rect =
@@ -6236,8 +6243,7 @@ impl MioTuneApp {
                         {
                             let target = (snap.position_secs + 15.0)
                                 .min(snap.duration_secs.max(0.0));
-                            self.audio.seek(target);
-                            self.last_overlay_fp = None;
+                            self.seek_or_update_resume(target, &ctx);
                         }
                     }
 
@@ -6619,6 +6625,18 @@ impl eframe::App for MioTuneApp {
                     let _ = store.update_track_duration(&tid, real_dur);
                 });
             }
+        }
+
+        // Reset consecutive auto-skip error counter once the active track plays successfully
+        if matches!(snap.status, PlaybackStatus::Playing)
+            && self.consecutive_autoplay_errors > 0
+            && snap
+                .track
+                .as_ref()
+                .is_some_and(|t| self.queue.current_track().is_some_and(|c| c.id == t.id))
+        {
+            self.consecutive_autoplay_errors = 0;
+            self.last_error_track_id = None;
         }
 
         // Legacy MioTune auto-skip on unavailable stream during autoplay (max 3 consecutive skips)
