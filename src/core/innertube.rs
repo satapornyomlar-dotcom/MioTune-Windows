@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 const YOUTUBE_API_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const YTM_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -22,6 +22,9 @@ const DEFAULT_GL: &str = "TH";
 pub struct InnerTubeClient {
     http: Client,
     visitor_data: RwLock<Option<String>>,
+    /// Single-flight guard so concurrent 403 handlers (`HttpMediaSource`, `RollingCache`,
+    /// `AudioEngine`) never stampede `sw.js_data` or clobber a freshly rotated clean token.
+    visitor_refresh_lock: AsyncMutex<()>,
 }
 
 impl Default for InnerTubeClient {
@@ -34,6 +37,7 @@ impl Default for InnerTubeClient {
         Self {
             http,
             visitor_data: RwLock::new(None),
+            visitor_refresh_lock: AsyncMutex::new(()),
         }
     }
 }
@@ -97,12 +101,65 @@ impl InnerTubeClient {
         if let Some(cached) = self.visitor_data.read().await.clone() {
             return Some(cached);
         }
+        let _guard = self.visitor_refresh_lock.lock().await;
+        if let Some(cached) = self.visitor_data.read().await.clone() {
+            return Some(cached);
+        }
         self.fetch_fresh_visitor_data().await
     }
 
     async fn refresh_visitor_data(&self) -> Option<String> {
         *self.visitor_data.write().await = None;
         self.fetch_fresh_visitor_data().await
+    }
+
+    /// Compare-And-Swap + single-flight `visitorData` rotation triggered when `googlevideo.com`
+    /// rejects mid-stream Range chunks with HTTP 403/410 (e.g. YouTube GVS A/B experiment buckets
+    /// like `fexp=...,52227522`). If another concurrent task already rotated away from `failed_vd`,
+    /// this reuses the newly rotated token instead of fetching `sw.js_data` again or clobbering it.
+    pub async fn rotate_visitor_data_if_matches(&self, failed_vd: Option<&str>) -> Option<String> {
+        let _guard = self.visitor_refresh_lock.lock().await;
+        let current = self.visitor_data.read().await.clone();
+        let should_rotate = match (failed_vd, current.as_deref()) {
+            (Some(failed), Some(cur)) => failed == cur,
+            (None, _) => true,
+            (Some(_), None) => true,
+        };
+        if !should_rotate {
+            return current;
+        }
+        self.refresh_visitor_data().await
+    }
+
+    /// Test-friendly helper to inspect the currently cached `visitorData` token.
+    pub async fn current_visitor_data(&self) -> Option<String> {
+        self.visitor_data.read().await.clone()
+    }
+
+    /// Test-friendly helper to seed or perform CAS rotation against a custom provider closure
+    /// without hitting the network.
+    pub async fn rotate_visitor_data_with<F, Fut>(
+        &self,
+        failed_vd: Option<&str>,
+        fetcher: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
+        let _guard = self.visitor_refresh_lock.lock().await;
+        let current = self.visitor_data.read().await.clone();
+        let should_rotate = match (failed_vd, current.as_deref()) {
+            (Some(failed), Some(cur)) => failed == cur,
+            (None, _) => true,
+            (Some(_), None) => true,
+        };
+        if !should_rotate {
+            return current;
+        }
+        let fresh = fetcher().await;
+        *self.visitor_data.write().await = fresh.clone();
+        fresh
     }
 
     async fn post_json(
@@ -145,13 +202,6 @@ impl InnerTubeClient {
             .json()
             .await
             .map_err(|e| CoreError::Network(format!("InnerTube JSON error: {e}")))?;
-
-        if let Some(vd) = parsed
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            && !vd.is_empty() && self.visitor_data.read().await.is_none() {
-                *self.visitor_data.write().await = Some(vd.to_string());
-            }
 
         Ok(parsed)
     }
@@ -446,6 +496,36 @@ impl InnerTubeClient {
 
     pub async fn fetch_related(&self, video_id: &str) -> Vec<Track> {
         self.get_radio(Some(video_id), None, None).await.tracks
+    }
+
+    /// Fetches plain-text lyrics for `video_id` directly from YouTube Music's Lyrics tab
+    /// (`/next` -> locate `MPLYt_...` lyrics browseId -> `/browse`), used as fallback when
+    /// LRCLIB does not have synced lyrics.
+    pub async fn get_lyrics(&self, video_id: &str) -> Option<String> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return None;
+        }
+        let next_body = json!({
+            "context": Self::ytm_context(),
+            "videoId": vid,
+            "isAudioOnly": true
+        });
+        let next_val = self
+            .post_json(YTM_API_BASE, "next", next_body, WEB_UA, None, true)
+            .await
+            .ok()?;
+        let lyrics_browse_id = find_lyrics_browse_id(&next_val)?;
+
+        let browse_body = json!({
+            "context": Self::ytm_context(),
+            "browseId": lyrics_browse_id
+        });
+        let browse_val = self
+            .post_json(YTM_API_BASE, "browse", browse_body, WEB_UA, None, true)
+            .await
+            .ok()?;
+        find_lyrics_description(&browse_val)
     }
 
     /// Fetches Trending / Popular songs in Thailand from YouTube Music Home (`FEmusic_home`).
@@ -1184,12 +1264,14 @@ impl MusicProvider for InnerTubeClient {
                     }
 
                     if attempt == 0 {
+                        let _guard = self.visitor_refresh_lock.lock().await;
                         vd = self.refresh_visitor_data().await;
                     }
                 }
                 Err(err) => {
                     last_reason = err.to_string();
                     if attempt == 0 {
+                        let _guard = self.visitor_refresh_lock.lock().await;
                         vd = self.refresh_visitor_data().await;
                     }
                 }
@@ -1204,8 +1286,9 @@ impl MusicProvider for InnerTubeClient {
             }
         })?;
 
-        let stream = extract_best_audio_stream(&player_val, quality, VISIONOS_UA)
+        let mut stream = extract_best_audio_stream(&player_val, quality, VISIONOS_UA)
             .ok_or(CoreError::NoAudioStream)?;
+        stream.visitor_data = vd;
 
         let details = player_val.get("videoDetails");
         let title = details
@@ -1404,6 +1487,7 @@ pub(crate) fn extract_best_audio_stream(
         quality_label: format!("{} kbps", (bitrate / 1000).max(1)),
         user_agent: Some(user_agent.to_string()),
         content_length,
+        visitor_data: None,
     })
 }
 
@@ -2903,6 +2987,63 @@ fn parse_home_playlist_card(item: &Value) -> Option<HomePlaylistCard> {
         thumbnail,
         is_album,
     })
+}
+
+fn find_lyrics_browse_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(bid) = map.get("browseId").and_then(Value::as_str)
+                && bid.starts_with("MPLYt_")
+            {
+                return Some(bid.to_string());
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_lyrics_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_lyrics_description(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer")
+                && let Some(desc) = extract_text(shelf.get("description"))
+            {
+                let trimmed = desc.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_description(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_lyrics_description(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

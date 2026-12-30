@@ -223,6 +223,69 @@ pub fn paint_queue_icon(painter: &Painter, c: Pos2, color: Color32) {
     painter.line_segment([c + vec2(-6.5, 4.5), c + vec2(2.5, 4.5)], st);
 }
 
+/// Crisp Spotify-style diagonal microphone icon for the Synced Lyrics button on the Player Bar.
+pub fn paint_lyrics_icon(painter: &Painter, c: Pos2, color: Color32, active: bool) {
+    let st = Stroke::new(1.6, color);
+    // Mic head at top-right, handle angled toward bottom-left
+    let head = c + vec2(2.6, -2.8);
+    painter.circle_stroke(head, 3.3, st);
+    painter.line_segment([head + vec2(-2.2, 2.2), c + vec2(-4.8, 5.2)], st);
+    painter.line_segment([c + vec2(-5.4, 3.8), c + vec2(-3.2, 6.0)], st);
+    if active {
+        painter.circle_filled(c + vec2(0.0, 10.0), 1.8, color);
+    }
+}
+
+/// Crisp Spotify-style right-sidebar "Now Playing View" icon (framed rectangle with play triangle).
+pub fn paint_now_playing_panel_icon(painter: &Painter, c: Pos2, color: Color32, active: bool) {
+    let st = Stroke::new(1.5, color);
+    let r = Rect::from_center_size(c, vec2(14.0, 11.0));
+    painter.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+    let tri = vec![
+        c + vec2(-1.6, -2.6),
+        c + vec2(2.8, 0.0),
+        c + vec2(-1.6, 2.6),
+    ];
+    painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+    if active {
+        painter.circle_filled(c + vec2(0.0, 10.0), 1.8, color);
+    }
+}
+
+/// Paints a crisp rounded cover texture with optional hover dark scrim + white play triangle.
+/// Uses `egui::Shape::Rect` with UV mapping so rounded corners cost zero extra RAM or shaders.
+pub fn paint_rounded_texture(
+    painter: &Painter,
+    rect: Rect,
+    tex_id: TextureId,
+    corner_radius: u8,
+) {
+    painter.add(
+        egui::epaint::RectShape::filled(rect, CornerRadius::same(corner_radius), Color32::WHITE)
+            .with_texture(
+                tex_id,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            ),
+    );
+}
+
+/// Paints a subtle translucent hover scrim with a crisp white `▶` play icon over a cover thumbnail.
+pub fn paint_hover_play_overlay(painter: &Painter, rect: Rect, corner_radius: u8) {
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(corner_radius),
+        Color32::from_black_alpha(135),
+    );
+    let c = rect.center();
+    let s = (rect.width().min(rect.height()) * 0.22).clamp(5.0, 11.0);
+    let tri = vec![
+        c + vec2(-s * 0.55, -s * 0.82),
+        c + vec2(s * 0.92, 0.0),
+        c + vec2(-s * 0.55, s * 0.82),
+    ];
+    painter.add(Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
+}
+
 pub fn paint_shuffle_icon(painter: &Painter, c: Pos2, color: Color32, active: bool) {
     let st = Stroke::new(1.6, color);
     // Bottom-left -> top-right

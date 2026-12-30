@@ -27,6 +27,7 @@ use crate::core::cache::RollingCache;
 use crate::core::importer::{
     ImportTarget, PlaylistImportResult, import_csv_content, import_external_link, new_cancel_flag,
 };
+use crate::core::lyrics::{LyricsData, active_lyric_index, fetch_lyrics};
 use crate::core::queue::{PrevAction, QueueSource, QueueState, RepeatMode};
 use crate::core::spotify::ImportProgressEvent;
 use crate::core::storage::{
@@ -52,11 +53,12 @@ use crate::platform::{
 };
 use crate::ui::fonts::SystemFontManager;
 use crate::ui::icons::{
-    paint_brand_dot, paint_circular_texture, paint_heart_icon, paint_home_icon, paint_live_icon,
-    paint_more_dots_icon, paint_music_note_icon, paint_next_icon, paint_play_pause_circle,
+    paint_brand_dot, paint_circular_texture, paint_heart_icon, paint_home_icon,
+    paint_hover_play_overlay, paint_live_icon, paint_lyrics_icon, paint_more_dots_icon,
+    paint_music_note_icon, paint_next_icon, paint_now_playing_panel_icon, paint_play_pause_circle,
     paint_playlist_icon, paint_plus_icon, paint_podcast_icon, paint_prev_icon, paint_queue_icon,
-    paint_refresh_icon, paint_repeat_icon, paint_search_icon, paint_settings_icon,
-    paint_shuffle_icon, paint_speaker_icon, sleek_slider,
+    paint_refresh_icon, paint_repeat_icon, paint_rounded_texture, paint_search_icon,
+    paint_settings_icon, paint_shuffle_icon, paint_speaker_icon, sleek_slider,
 };
 use crate::ui::modals::{
     AddToPlaylistModalState, ImportPanelUi, ModalAction, SettingsModalState,
@@ -91,6 +93,49 @@ const HOME_MANUAL_REFRESH_COOLDOWN_SECS: u64 = 5;
 const SUGGEST_DEBOUNCE_MS: u64 = 120;
 const RECENT_PLAYED_IDS_CAP: usize = 80;
 const PODCAST_UPNEXT_MAX: usize = 8;
+const LYRICS_CACHE_MAX_ENTRIES: usize = 20;
+const TOAST_DURATION_MS: u64 = 1800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RightPanelTab {
+    #[default]
+    NowPlaying,
+    Queue,
+}
+
+/// Sort mode for Playlist Detail and Liked Songs views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackSortMode {
+    #[default]
+    Custom,
+    TitleAsc,
+    ArtistAsc,
+    DurationAsc,
+}
+
+impl TrackSortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom order",
+            Self::TitleAsc => "Title (A–Z)",
+            Self::ArtistAsc => "Artist",
+            Self::DurationAsc => "Duration",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [
+        Self::Custom,
+        Self::TitleAsc,
+        Self::ArtistAsc,
+        Self::DurationAsc,
+    ];
+}
+
+struct LyricsCompleted {
+    generation: u64,
+    track_id: String,
+    data: Option<LyricsData>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
@@ -104,6 +149,7 @@ enum ActiveView {
     RemotePlaylist(HomePlaylistCard),
     Artist(String),
     Album(String),
+    Lyrics,
 }
 
 struct SearchCompleted {
@@ -209,6 +255,8 @@ pub struct MioTuneApp {
     user_bitrate_pref: BitrateQuality,
     thumbs: ThumbnailCache,
     fonts: SystemFontManager,
+    /// Smoothly interpolated ambient glow RGB derived from the active track's cover art.
+    ambient_rgb: [f32; 3],
 
     // OS integrations
     main_hwnd: Option<isize>,
@@ -238,6 +286,22 @@ pub struct MioTuneApp {
     last_error_track_id: Option<String>,
     last_play_was_autoplay: bool,
     show_queue_drawer: bool,
+    right_panel_tab: RightPanelTab,
+    // Inline Playlist / Liked Songs Filter & Sort state (resets cleanly when switching scopes)
+    playlist_filter_scope: String,
+    playlist_filter_query: String,
+    playlist_sort_mode: TrackSortMode,
+    // On-demand Synced Lyrics state (bounded <= 20 tracks in RAM; fetched only when Lyrics view is open)
+    lyrics_cache: LruCache<String, Option<LyricsData>>,
+    lyrics_loading_track_id: Option<String>,
+    lyrics_generation: u64,
+    lyrics_tx: mpsc::Sender<LyricsCompleted>,
+    lyrics_rx: mpsc::Receiver<LyricsCompleted>,
+    lyrics_last_active_line: Option<(String, usize)>,
+    lyrics_user_scrolled_until: Option<Instant>,
+    // Zero-cost Polish: Micro Toast & Dynamic Window Title cache
+    toast: Option<(String, Instant)>,
+    last_window_title: String,
     liked: Vec<Track>,
     liked_ids: HashSet<String>,
     playlists: Vec<SavedPlaylist>,
@@ -535,6 +599,7 @@ impl MioTuneApp {
         let (import_done_tx, import_done_rx) = mpsc::channel();
         let (csv_pick_tx, csv_pick_rx) = mpsc::channel();
         let (piped_save_tx, piped_save_rx) = mpsc::channel();
+        let (lyrics_tx, lyrics_rx) = mpsc::channel();
 
         let saved_window_state = saved_settings.window.clone();
         let saved_last_view = saved_settings.last_view.clone();
@@ -575,6 +640,7 @@ impl MioTuneApp {
             user_bitrate_pref,
             thumbs,
             fonts,
+            ambient_rgb: [0.0, 0.0, 0.0],
             main_hwnd,
             _tray: tray,
             hotkeys,
@@ -600,6 +666,19 @@ impl MioTuneApp {
             last_error_track_id: None,
             last_play_was_autoplay: false,
             show_queue_drawer: saved_queue_drawer,
+            right_panel_tab: RightPanelTab::NowPlaying,
+            playlist_filter_scope: String::new(),
+            playlist_filter_query: String::new(),
+            playlist_sort_mode: TrackSortMode::Custom,
+            lyrics_cache: LruCache::new(NonZeroUsize::new(LYRICS_CACHE_MAX_ENTRIES).unwrap()),
+            lyrics_loading_track_id: None,
+            lyrics_generation: 0,
+            lyrics_tx,
+            lyrics_rx,
+            lyrics_last_active_line: None,
+            lyrics_user_scrolled_until: None,
+            toast: None,
+            last_window_title: "MioTune".to_string(),
             liked,
             liked_ids,
             playlists,
@@ -927,6 +1006,7 @@ impl MioTuneApp {
             ActiveView::Artist(_) => self.artist_loading,
             ActiveView::Album(_) => self.album_loading,
             ActiveView::RemotePlaylist(_) => self.remote_playlist_loading,
+            ActiveView::Lyrics => self.lyrics_loading_track_id.is_some(),
             ActiveView::Liked | ActiveView::Playlists | ActiveView::PlaylistDetail(_) => false,
         }
     }
@@ -960,6 +1040,14 @@ impl MioTuneApp {
             }
             ActiveView::RemotePlaylist(card) => {
                 self.open_remote_playlist(card, ctx);
+            }
+            ActiveView::Lyrics => {
+                if let Some(track) = self.audio.snapshot().track {
+                    self.lyrics_cache.pop(&track.id);
+                    self.lyrics_loading_track_id = None;
+                    self.lyrics_last_active_line = None;
+                    self.ensure_lyrics_for_track(&track, ctx);
+                }
             }
             ActiveView::Liked | ActiveView::Playlists | ActiveView::PlaylistDetail(_) => {
                 self.refresh_library_cache();
@@ -1770,12 +1858,64 @@ impl MioTuneApp {
         });
     }
 
-    fn toggle_like(&mut self, track: &Track) {
-        if let Ok((_, updated)) = self.store.toggle_like(track.clone()) {
+    fn show_toast(&mut self, msg: impl Into<String>, ctx: &egui::Context) {
+        self.toast = Some((msg.into(), Instant::now()));
+        ctx.request_repaint();
+    }
+
+    fn toggle_like(&mut self, track: &Track, ctx: &egui::Context) {
+        if let Ok((now_liked, updated)) = self.store.toggle_like(track.clone()) {
             self.liked_ids = updated.iter().map(|t| t.id.clone()).collect();
             self.liked = updated;
             self.last_overlay_fp = None;
+            self.show_toast(
+                if now_liked {
+                    "Added to Liked Songs"
+                } else {
+                    "Removed from Liked Songs"
+                },
+                ctx,
+            );
         }
+    }
+
+    /// Triggers an on-demand Lyrics lookup when the user is viewing `ActiveView::Lyrics`.
+    fn ensure_lyrics_for_track(&mut self, track: &Track, ctx: &egui::Context) {
+        if self.lyrics_cache.contains(&track.id) {
+            return;
+        }
+        if self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str()) {
+            return;
+        }
+
+        self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
+        let generation = self.lyrics_generation;
+        self.lyrics_loading_track_id = Some(track.id.clone());
+
+        let provider = Arc::clone(&self.provider);
+        let tx = self.lyrics_tx.clone();
+        let ctx_clone = ctx.clone();
+        let track_id = track.id.clone();
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let duration_secs = track.duration_secs;
+
+        self.rt.spawn(async move {
+            let data = fetch_lyrics(
+                &provider.innertube,
+                &track_id,
+                &title,
+                &artist,
+                duration_secs,
+            )
+            .await;
+            let _ = tx.send(LyricsCompleted {
+                generation,
+                track_id,
+                data,
+            });
+            ctx_clone.request_repaint();
+        });
     }
 
     fn track_window_and_view_state(&mut self, ctx: &egui::Context) {
@@ -2163,6 +2303,20 @@ impl MioTuneApp {
                     self.podcast_tracks = feed.tracks;
                 }
             }
+        }
+
+        while let Ok(done) = self.lyrics_rx.try_recv() {
+            if self.lyrics_loading_track_id.as_deref() == Some(done.track_id.as_str())
+                && done.generation == self.lyrics_generation
+            {
+                self.lyrics_loading_track_id = None;
+            }
+            if let Some(ref lyr) = done.data {
+                for line in &lyr.lines {
+                    self.scan_cjk_text(&line.text, ctx);
+                }
+            }
+            self.lyrics_cache.put(done.track_id, done.data);
         }
 
         while let Ok(done) = self.artist_rx.try_recv() {
@@ -2554,16 +2708,31 @@ impl MioTuneApp {
         for act in actions {
             match act {
                 ModalAction::ToggleTrackInPlaylist { playlist_id, track } => {
-                    if let Ok((_, updated)) = self.store.toggle_track_in_playlist(&playlist_id, track)
+                    if let Ok((added, updated)) =
+                        self.store.toggle_track_in_playlist(&playlist_id, track)
                     {
+                        let pl_name = updated
+                            .iter()
+                            .find(|p| p.id == playlist_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "playlist".to_string());
                         self.playlists = updated;
                         self.last_overlay_fp = None;
+                        self.show_toast(
+                            if added {
+                                format!("Added to \"{pl_name}\"")
+                            } else {
+                                format!("Removed from \"{pl_name}\"")
+                            },
+                            ctx,
+                        );
                     }
                 }
                 ModalAction::CreatePlaylistAndAdd { name, track } => {
-                    if let Ok((_, updated)) = self.store.create_playlist(&name, Some(track)) {
+                    if let Ok((created, updated)) = self.store.create_playlist(&name, Some(track)) {
                         self.playlists = updated;
                         self.last_overlay_fp = None;
+                        self.show_toast(format!("Created & added to \"{}\"", created.name), ctx);
                     }
                 }
                 ModalAction::ApplyOverlaySettings { enabled, shortcut } => {
@@ -3491,32 +3660,80 @@ impl MioTuneApp {
     }
 
     // -------------------------------------------------------------------------
-    // Optional Right Up Next Queue Drawer (`280px`)
+    // Optional Right Sidebar (`296px`) — Spotify-style `Now Playing` | `Queue` Tabs
     // -------------------------------------------------------------------------
     fn render_queue_drawer(&mut self, ui: &mut egui::Ui, snap: &PlaybackSnapshot) {
         let ctx = ui.ctx().clone();
         ui.set_min_width(ui.available_width());
         ui.add_space(4.0);
 
+        // Tabbed Header: `Now Playing` | `Queue` + Close `×`
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Up Next ({})", self.queue.len()))
-                    .strong()
-                    .size(14.5)
-                    .color(TEXT_PRIMARY),
-            );
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (tab, label) in [
+                (RightPanelTab::NowPlaying, "Now Playing".to_string()),
+                (
+                    RightPanelTab::Queue,
+                    if self.queue.is_empty() {
+                        "Queue".to_string()
+                    } else {
+                        format!("Queue ({})", self.queue.len())
+                    },
+                ),
+            ] {
+                let active = self.right_panel_tab == tab;
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(13.5)
+                            .strong()
+                            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                    )
+                    .sense(Sense::click()),
+                );
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if active {
+                    let y = resp.rect.max.y + 4.0;
+                    ui.painter().line_segment(
+                        [pos2(resp.rect.min.x, y), pos2(resp.rect.max.x, y)],
+                        Stroke::new(2.0, ACCENT_RED),
+                    );
+                }
+                if resp.clicked() {
+                    self.right_panel_tab = tab;
+                }
+            }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Close").clicked() {
+                let close_btn = ui.add(
+                    egui::Button::new(RichText::new("×").size(16.0).color(TEXT_SECONDARY))
+                        .frame(false),
+                );
+                if close_btn.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if close_btn.on_hover_text("Close panel").clicked() {
                     self.show_queue_drawer = false;
                 }
-                if self.queue.len() > 1 && ui.small_button("Clear").clicked() {
+                if self.right_panel_tab == RightPanelTab::Queue
+                    && self.queue.len() > 1
+                    && ui.small_button("Clear").clicked()
+                {
                     self.queue.clear_upcoming();
+                    self.show_toast("Cleared upcoming queue", &ctx);
                 }
             });
         });
         ui.add_space(6.0);
         ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+
+        if self.right_panel_tab == RightPanelTab::NowPlaying {
+            self.render_now_playing_tab(ui, snap);
+            return;
+        }
 
         // Interactive Radio Tuner Chips (visible whenever playing Radio)
         if !self.radio_chips.is_empty() || self.radio_loading {
@@ -3687,6 +3904,337 @@ impl MioTuneApp {
         }
     }
 
+    /// Spotify-inspired Right Sidebar "Now Playing View": crisp large cover with ambient halo,
+    /// track metadata, codec badge, Like button, and interactive "Next in Queue" card.
+    fn render_now_playing_tab(&mut self, ui: &mut egui::Ui, snap: &PlaybackSnapshot) {
+        let ctx = ui.ctx().clone();
+        let Some(track) = snap.track.clone() else {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Nothing playing yet")
+                        .size(14.0)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Pick any song or playlist to view cover art and queue details.")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        };
+
+        let mut open_artist: Option<(Option<String>, String)> = None;
+        let mut toggle_like_now = false;
+        let mut open_lyrics_now = false;
+        let mut switch_to_queue = false;
+        let mut jump_to_next_pos: Option<usize> = None;
+
+        ScrollArea::vertical()
+            .id_salt("now_playing_panel_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let panel_w = ui.available_width();
+                let cover_dim = (panel_w - 4.0).clamp(180.0, 264.0);
+                let fallback = if !track.id.trim().is_empty() {
+                    Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id))
+                } else {
+                    None
+                };
+
+                // Large square cover art (`256px` Banner tier for sharpness) with subtle ambient halo
+                ui.vertical_centered(|ui| {
+                    let (cover_rect, _) =
+                        ui.allocate_exact_size(vec2(cover_dim, cover_dim), Sense::hover());
+                    let r = self.ambient_rgb[0].round().clamp(0.0, 255.0) as u8;
+                    let g = self.ambient_rgb[1].round().clamp(0.0, 255.0) as u8;
+                    let b = self.ambient_rgb[2].round().clamp(0.0, 255.0) as u8;
+                    if r > 0 || g > 0 || b > 0 {
+                        ui.painter().rect_filled(
+                            cover_rect.expand(6.0),
+                            CornerRadius::same(14),
+                            Color32::from_rgba_unmultiplied(r, g, b, 34),
+                        );
+                    }
+                    if let Some(tex) = self.thumbs.get_or_request_with_fallback(
+                        &track.thumbnail,
+                        fallback.as_deref(),
+                        ImageKind::Banner,
+                        &ctx,
+                    ) {
+                        paint_rounded_texture(ui.painter(), cover_rect, tex.id(), 10);
+                    } else {
+                        ui.painter().rect_filled(
+                            cover_rect,
+                            CornerRadius::same(10),
+                            BG_SURFACE_ELEVATED,
+                        );
+                        paint_music_note_icon(
+                            ui.painter(),
+                            cover_rect.center(),
+                            cover_dim * 0.25,
+                            TEXT_MUTED,
+                        );
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Title + Artist on left, Heart button on right
+                let is_liked = self.liked_ids.contains(&track.id);
+                ui.horizontal(|ui| {
+                    let title_w = (ui.available_width() - 36.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(title_w, 46.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&track.title)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                            if !track.artist.trim().is_empty() {
+                                let hover_id = ui.make_persistent_id("np_panel_artist_hover");
+                                let was_hovered = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
+                                let mut rt = RichText::new(&track.artist).size(13.0).color(
+                                    if was_hovered {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    },
+                                );
+                                if was_hovered {
+                                    rt = rt.underline();
+                                }
+                                let resp =
+                                    ui.add(egui::Label::new(rt).truncate().sense(Sense::click()));
+                                let hov = resp.hovered();
+                                if hov != was_hovered {
+                                    ui.ctx().data_mut(|d| d.insert_temp(hover_id, hov));
+                                    ctx.request_repaint();
+                                }
+                                if hov {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    open_artist =
+                                        Some((track.artist_id.clone(), track.artist.clone()));
+                                }
+                            }
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (h_rect, h_resp) =
+                            ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                        if h_resp.hovered() {
+                            ui.painter()
+                                .circle_filled(h_rect.center(), 14.0, BG_SURFACE_HOVER);
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        paint_heart_icon(
+                            ui.painter(),
+                            h_rect.center(),
+                            16.5,
+                            if is_liked {
+                                ACCENT_RED
+                            } else if h_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                            is_liked,
+                        );
+                        if h_resp
+                            .on_hover_text(if is_liked { "Unlike" } else { "Like" })
+                            .clicked()
+                        {
+                            toggle_like_now = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Stream quality pill + quick "Lyrics" shortcut pill
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    if !snap.stream_label.is_empty() {
+                        Frame::new()
+                            .fill(BG_SURFACE_ELEVATED)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&snap.stream_label)
+                                        .size(11.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                    }
+                    let lyr_active = self.view == ActiveView::Lyrics;
+                    let lyr_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(if lyr_active { "Viewing Lyrics" } else { "Lyrics" })
+                                .size(11.0)
+                                .strong()
+                                .color(if lyr_active { ACCENT_RED } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if lyr_active {
+                            ACCENT_RED_SOFT
+                        } else {
+                            BG_SURFACE_ELEVATED
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if lyr_active { ACCENT_RED } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(10)),
+                    );
+                    if lyr_btn.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if lyr_btn.clicked() {
+                        open_lyrics_now = true;
+                    }
+                });
+
+                ui.add_space(16.0);
+
+                // Compact "Next in Queue" card
+                let items = self.queue.ordered_items();
+                let cur_pos = self.queue.current_order_pos();
+                let next_entry = cur_pos.and_then(|cp| {
+                    items
+                        .iter()
+                        .find(|(pos, _)| *pos > cp)
+                        .cloned()
+                });
+
+                Frame::new()
+                    .fill(Color32::from_rgb(0x14, 0x14, 0x14))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Next in Queue")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let open_q = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Open queue")
+                                            .size(11.5)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                if open_q.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if open_q.clicked() {
+                                    switch_to_queue = true;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        if let Some((next_pos, next_track)) = next_entry {
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 44.0),
+                                Sense::click(),
+                            );
+                            if row_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(6),
+                                    BG_SURFACE_HOVER,
+                                );
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let inner = row_rect.shrink2(vec2(4.0, 2.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            self.render_track_thumbnail_with_hover(
+                                &mut child,
+                                &next_track,
+                                vec2(38.0, 38.0),
+                                row_resp.hovered(),
+                            );
+                            child.add_space(8.0);
+                            let tw = (child.available_width() - 4.0).max(60.0);
+                            child.allocate_ui_with_layout(
+                                vec2(tw, 38.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&next_track.title)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&next_track.artist)
+                                                .size(11.0)
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            if row_resp.clicked() {
+                                jump_to_next_pos = Some(next_pos);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Autoplay Radio will pick the next song.")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+            });
+
+        if toggle_like_now {
+            self.toggle_like(&track, &ctx);
+        } else if open_lyrics_now {
+            if self.view == ActiveView::Lyrics {
+                self.navigate_back();
+            } else {
+                self.navigate_to(ActiveView::Lyrics);
+            }
+        } else if switch_to_queue {
+            self.right_panel_tab = RightPanelTab::Queue;
+        } else if let Some((aid, name)) = open_artist {
+            self.open_artist_for_track(aid, name, &ctx);
+        } else if let Some(pos) = jump_to_next_pos
+            && let Some(next_track) = self.queue.jump_to_order_pos(pos)
+        {
+            self.start_playing_track(next_track, false, &ctx);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Central Views
     // -------------------------------------------------------------------------
@@ -3714,6 +4262,347 @@ impl MioTuneApp {
             ActiveView::RemotePlaylist(card) => self.render_remote_playlist_view(ui, snap, &card),
             ActiveView::Artist(id) => self.render_artist_view(ui, snap, &id),
             ActiveView::Album(id) => self.render_album_view(ui, snap, &id),
+            ActiveView::Lyrics => self.render_lyrics_view(ui, snap),
+        }
+    }
+
+    /// Full-center Spotify-inspired Synced Lyrics stage with ambient backdrop,
+    /// non-intrusive auto-scroll, and click-any-line seeking.
+    fn render_lyrics_view(&mut self, ui: &mut egui::Ui, snap: &PlaybackSnapshot) {
+        let ctx = ui.ctx().clone();
+        let Some(track) = snap.track.clone() else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("No track playing")
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Play any song to view live time-synced lyrics.")
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(12.0);
+                if ui.add(secondary_pill_btn("Back")).clicked() {
+                    self.navigate_back();
+                }
+            });
+            return;
+        };
+
+        // Ensure lyrics are requested on-demand for the active track
+        self.ensure_lyrics_for_track(&track, &ctx);
+        let is_loading = self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str());
+        let cached_entry = self.lyrics_cache.get(&track.id).cloned();
+        let lyrics_data = cached_entry.as_ref().and_then(|opt| opt.as_ref());
+        let is_synced = lyrics_data.is_some_and(|d| d.is_synced);
+
+        // Richer moody ambient backdrop across the full Lyrics stage
+        let stage_rect = ui.max_rect().expand2(vec2(20.0, 14.0));
+        paint_lyrics_ambient_backdrop(ui.painter(), stage_rect, self.ambient_rgb);
+
+        let mut close_clicked = false;
+        let mut open_artist = false;
+        let mut seek_target: Option<f64> = None;
+
+        // Compact Top Header: cover + title/artist on left, Source badge + Close on right
+        ui.horizontal(|ui| {
+            self.render_track_thumbnail(ui, &track, vec2(48.0, 48.0));
+            ui.add_space(10.0);
+            let title_w = (ui.available_width() - 250.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                vec2(title_w, 46.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.title)
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                    let artist_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.artist)
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .truncate()
+                        .sense(Sense::click()),
+                    );
+                    if artist_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if artist_resp.clicked() {
+                        open_artist = true;
+                    }
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close_btn = ui.add(
+                    egui::Button::new(RichText::new("× Close").size(12.0).color(TEXT_PRIMARY))
+                        .fill(Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 16))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 28),
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .min_size(vec2(72.0, 26.0)),
+                );
+                if close_btn.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if close_btn.clicked() {
+                    close_clicked = true;
+                }
+
+                if let Some(data) = lyrics_data {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 14))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 24),
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(data.source.badge_label())
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                }
+
+                // If user manually scrolled away from synced auto-scroll, offer 1-click Re-sync pill
+                if is_synced
+                    && self
+                        .lyrics_user_scrolled_until
+                        .is_some_and(|until| Instant::now() < until)
+                {
+                    ui.add_space(6.0);
+                    let resync_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new("Sync scroll")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .fill(ACCENT_RED)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12))
+                        .min_size(vec2(78.0, 26.0)),
+                    );
+                    if resync_btn.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resync_btn.clicked() {
+                        self.lyrics_user_scrolled_until = None;
+                        self.lyrics_last_active_line = None;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+
+        if is_loading && cached_entry.is_none() {
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Finding synced lyrics...")
+                        .size(14.0)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+        } else if let Some(data) = lyrics_data.cloned() {
+            let live_pos = self.dragging_seek_secs.unwrap_or(snap.position_secs);
+            let active_idx = if data.is_synced {
+                active_lyric_index(&data.lines, live_pos)
+            } else {
+                None
+            };
+
+            // If switched to a different track, clear any previous manual-scroll pause immediately
+            if self
+                .lyrics_last_active_line
+                .as_ref()
+                .is_some_and(|(prev_id, _)| prev_id != &track.id)
+            {
+                self.lyrics_user_scrolled_until = None;
+                self.lyrics_last_active_line = None;
+            }
+
+            // Detect manual mouse-wheel scrolling so auto-scroll never fights the user
+            let scroll_wheel_y = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll_wheel_y.abs() > 0.5 && ui.rect_contains_pointer(ui.max_rect()) {
+                self.lyrics_user_scrolled_until =
+                    Some(Instant::now() + Duration::from_secs(5));
+            }
+            let user_scroll_paused = self
+                .lyrics_user_scrolled_until
+                .is_some_and(|until| Instant::now() < until);
+
+            let should_auto_scroll = if let Some(idx) = active_idx {
+                let key = (track.id.clone(), idx);
+                if self.lyrics_last_active_line.as_ref() != Some(&key) {
+                    self.lyrics_last_active_line = Some(key);
+                    !user_scroll_paused
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let footer_h = if data.is_synced { 22.0 } else { 4.0 };
+            let scroll_h = (ui.available_height() - footer_h).max(160.0);
+
+            ScrollArea::vertical()
+                .id_salt(("lyrics_scroll", &track.id))
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let content_w = (ui.available_width() - 32.0).clamp(260.0, 880.0);
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(content_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 14.0;
+                                for (idx, line) in data.lines.iter().enumerate() {
+                                    if line.text.is_empty() {
+                                        ui.add_space(8.0);
+                                        continue;
+                                    }
+
+                                    let is_active = active_idx == Some(idx);
+                                    let is_past = active_idx.is_some_and(|a| idx < a);
+                                    let (font_size, base_col) = if data.is_synced {
+                                        if is_active {
+                                            (27.0, TEXT_PRIMARY)
+                                        } else if is_past {
+                                            (
+                                                21.5,
+                                                Color32::from_rgba_unmultiplied(
+                                                    0xFF, 0xFF, 0xFF, 96,
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                21.5,
+                                                Color32::from_rgba_unmultiplied(
+                                                    0xFF, 0xFF, 0xFF, 155,
+                                                ),
+                                            )
+                                        }
+                                    } else {
+                                        (
+                                            19.5,
+                                            Color32::from_rgba_unmultiplied(
+                                                0xFF, 0xFF, 0xFF, 220,
+                                            ),
+                                        )
+                                    };
+
+                                    let clickable = line.time_secs.is_some();
+                                    let line_frame = Frame::new()
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(10, 4));
+                                    let resp = line_frame
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(content_w - 20.0);
+                                            let mut rt = RichText::new(&line.text)
+                                                .size(font_size)
+                                                .color(base_col);
+                                            if is_active || !data.is_synced {
+                                                rt = rt.strong();
+                                            }
+                                            ui.add(
+                                                egui::Label::new(rt)
+                                                    .wrap()
+                                                    .sense(if clickable {
+                                                        Sense::click()
+                                                    } else {
+                                                        Sense::hover()
+                                                    }),
+                                            )
+                                        })
+                                        .inner;
+
+                                    if clickable && resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            resp.rect.expand2(vec2(8.0, 3.0)),
+                                            CornerRadius::same(8),
+                                            Color32::from_rgba_unmultiplied(
+                                                0xFF, 0xFF, 0xFF, 16,
+                                            ),
+                                        );
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if is_active && should_auto_scroll {
+                                        resp.scroll_to_me(Some(Align::Center));
+                                    }
+                                    if let Some(ts) = line.time_secs
+                                        && resp.clicked()
+                                    {
+                                        seek_target = Some(ts);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(96.0);
+                });
+
+            if data.is_synced {
+                ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
+                    ui.label(
+                        RichText::new("Click any line to seek")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            }
+        } else {
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("No lyrics found for this track")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Instrumental, live, or newly released tracks may not have lyrics yet.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                );
+            });
+        }
+
+        if close_clicked {
+            self.navigate_back();
+        } else if open_artist {
+            self.open_artist_for_track(track.artist_id, track.artist, &ctx);
+        } else if let Some(ts) = seek_target {
+            self.lyrics_user_scrolled_until = None;
+            self.lyrics_last_active_line = None;
+            self.seek_or_update_resume(ts, &ctx);
         }
     }
 
@@ -3737,7 +4626,7 @@ impl MioTuneApp {
         home_scroll.show(ui, |ui| {
                 ui.add_space(4.0);
 
-                // 1. Listen Again (quick personal resume at top)
+                // 1. Listen Again (responsive 2-column YouTube Music Quick Picks grid on wide windows)
                 if !recent.is_empty() {
                     ui.label(
                         RichText::new("Listen Again")
@@ -3746,14 +4635,25 @@ impl MioTuneApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.add_space(6.0);
-                    self.render_track_list(
-                        ui,
-                        &recent,
-                        snap,
-                        None,
-                        QueueSource::Songs,
-                        "home_recent",
-                    );
+                    if ui.available_width() >= 960.0 && recent.len() >= 2 {
+                        self.render_track_grid_2col(
+                            ui,
+                            &recent,
+                            snap,
+                            None,
+                            QueueSource::Songs,
+                            "home_recent",
+                        );
+                    } else {
+                        self.render_track_list(
+                            ui,
+                            &recent,
+                            snap,
+                            None,
+                            QueueSource::Songs,
+                            "home_recent",
+                        );
+                    }
                     ui.add_space(22.0);
                 }
 
@@ -3926,19 +4826,19 @@ impl MioTuneApp {
                                         ImageKind::Cover,
                                         &ctx,
                                     ) {
-                                        ui.painter().image(
-                                            tex.id(),
+                                        paint_rounded_texture(
+                                            ui.painter(),
                                             cover_rect,
-                                            egui::Rect::from_min_max(
-                                                pos2(0.0, 0.0),
-                                                pos2(1.0, 1.0),
-                                            ),
-                                            if hovered {
-                                                Color32::from_rgb(235, 235, 235)
-                                            } else {
-                                                Color32::WHITE
-                                            },
+                                            tex.id(),
+                                            8,
                                         );
+                                        if hovered {
+                                            ui.painter().rect_filled(
+                                                cover_rect,
+                                                CornerRadius::same(8),
+                                                Color32::from_black_alpha(32),
+                                            );
+                                        }
                                     } else {
                                         ui.painter().rect_filled(
                                             cover_rect,
@@ -4617,53 +5517,69 @@ impl MioTuneApp {
     fn render_liked_view(&mut self, ui: &mut egui::Ui, snap: &PlaybackSnapshot) {
         let ctx = ui.ctx().clone();
         let tracks = self.liked.clone();
+        self.sync_playlist_filter_scope(LIKED_PLAYLIST_ID);
 
+        let visible_indices = filter_and_sort_track_indices(
+            &tracks,
+            &self.playlist_filter_query,
+            self.playlist_sort_mode,
+        );
+        let visible_tracks: Vec<Track> =
+            visible_indices.iter().map(|&i| tracks[i].clone()).collect();
+        let total_dur_text = format_total_duration_human(&tracks);
+
+        // Hero Header with 2x2 Mosaic Cover + Total Duration
         ui.horizontal(|ui| {
+            self.render_mosaic_cover(ui, &tracks, 112.0);
+            ui.add_space(16.0);
             ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("PLAYLIST").size(10.5).strong().color(TEXT_MUTED));
                 ui.label(
                     RichText::new("Liked Songs")
-                        .size(22.0)
+                        .size(26.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(
-                    RichText::new(format!("{} song(s)", tracks.len()))
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let meta = if total_dur_text.is_empty() {
+                    format!("{} song(s)", tracks.len())
+                } else {
+                    format!("{} song(s)  •  {total_dur_text}", tracks.len())
+                };
+                ui.label(RichText::new(meta).size(12.5).color(TEXT_SECONDARY));
+                ui.add_space(10.0);
                 if !tracks.is_empty() {
-                    if ui
-                        .add(secondary_pill_btn("Shuffle"))
-                        .clicked()
-                    {
-                        self.queue.set_shuffle(true);
-                        self.play_from_list(
-                            &tracks,
-                            0,
-                            Some(LIKED_PLAYLIST_ID.to_string()),
-                            QueueSource::Liked,
-                            &ctx,
-                        );
-                    }
-                    if ui
-                        .add(primary_white_pill_btn("Play All"))
-                        .clicked()
-                    {
-                        self.queue.set_shuffle(false);
-                        self.play_from_list(
-                            &tracks,
-                            0,
-                            Some(LIKED_PLAYLIST_ID.to_string()),
-                            QueueSource::Liked,
-                            &ctx,
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        let play_source = if visible_tracks.is_empty() {
+                            &tracks
+                        } else {
+                            &visible_tracks
+                        };
+                        if ui.add(primary_white_pill_btn("▶ Play")).clicked() {
+                            self.queue.set_shuffle(false);
+                            self.play_from_list(
+                                play_source,
+                                0,
+                                Some(LIKED_PLAYLIST_ID.to_string()),
+                                QueueSource::Liked,
+                                &ctx,
+                            );
+                        }
+                        if ui.add(secondary_pill_btn("Shuffle")).clicked() {
+                            self.queue.set_shuffle(true);
+                            self.play_from_list(
+                                play_source,
+                                0,
+                                Some(LIKED_PLAYLIST_ID.to_string()),
+                                QueueSource::Liked,
+                                &ctx,
+                            );
+                        }
+                    });
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         if tracks.is_empty() {
             ui.label(
@@ -4674,13 +5590,29 @@ impl MioTuneApp {
             return;
         }
 
+        // Inline Filter & Sort Toolbar
+        self.render_filter_sort_toolbar(ui, tracks.len(), visible_tracks.len(), "liked_filter");
+        ui.add_space(8.0);
+
+        if visible_tracks.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "No liked songs matching \"{}\".",
+                    self.playlist_filter_query.trim()
+                ))
+                .size(13.0)
+                .color(TEXT_SECONDARY),
+            );
+            return;
+        }
+
         ScrollArea::vertical()
             .id_salt("liked_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.render_track_list(
                     ui,
-                    &tracks,
+                    &visible_tracks,
                     snap,
                     Some(LIKED_PLAYLIST_ID),
                     QueueSource::Liked,
@@ -4931,6 +5863,17 @@ impl MioTuneApp {
             return;
         };
 
+        self.sync_playlist_filter_scope(&pl.id);
+        let visible_indices = filter_and_sort_track_indices(
+            &pl.tracks,
+            &self.playlist_filter_query,
+            self.playlist_sort_mode,
+        );
+        let visible_tracks: Vec<Track> = visible_indices
+            .iter()
+            .map(|&i| pl.tracks[i].clone())
+            .collect();
+        let total_dur_text = format_total_duration_human(&pl.tracks);
         let is_renaming = self.renaming_playlist_id.as_deref() == Some(pl.id.as_str());
 
         ui.horizontal(|ui| {
@@ -4940,15 +5883,18 @@ impl MioTuneApp {
         });
         ui.add_space(8.0);
 
+        let mut deleted_playlist = false;
+        // Spotify-style Hero Header: 124x124 2x2 Mosaic Cover + Total Duration + Action Row
         ui.horizontal(|ui| {
-            let cover = pl.tracks.first().map(|t| t.thumbnail.as_str()).unwrap_or("");
-            self.render_thumbnail(ui, cover, vec2(68.0, 68.0), ImageKind::Cover);
-            ui.add_space(12.0);
+            self.render_mosaic_cover(ui, &pl.tracks, 124.0);
+            ui.add_space(16.0);
             ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("PLAYLIST").size(10.5).strong().color(TEXT_MUTED));
                 if is_renaming {
                     ui.horizontal(|ui| {
                         let rename_resp = ui.add_sized(
-                            vec2(220.0, 28.0),
+                            vec2(240.0, 28.0),
                             TextEdit::singleline(&mut self.rename_input),
                         );
                         let enter =
@@ -4959,6 +5905,7 @@ impl MioTuneApp {
                             self.playlists = list;
                             self.renaming_playlist_id = None;
                             self.last_overlay_fp = None;
+                            self.show_toast("Playlist renamed", &ctx);
                         }
                         if ui.button("Cancel").clicked() {
                             self.renaming_playlist_id = None;
@@ -4967,65 +5914,76 @@ impl MioTuneApp {
                 } else {
                     ui.label(
                         RichText::new(&pl.name)
-                            .size(22.0)
+                            .size(26.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                 }
-                ui.label(
-                    RichText::new(format!("Playlist  •  {} song(s)", pl.tracks.len()))
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
-            });
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Delete").size(12.0).color(ERROR_TEXT))
-                            .fill(ERROR_BG)
-                            .stroke(Stroke::NONE),
-                    )
-                    .clicked()
-                    && let Ok(list) = self.store.delete_playlist(&pl.id)
-                {
-                    self.playlists = list;
-                    self.view = ActiveView::Playlists;
-                    self.last_overlay_fp = None;
-                    return;
-                }
-                if !is_renaming && ui.button("Rename").clicked() {
-                    self.renaming_playlist_id = Some(pl.id.clone());
-                    self.rename_input = pl.name.clone();
-                }
-                if !pl.tracks.is_empty() {
-                    if ui.add(secondary_pill_btn("Shuffle")).clicked() {
-                        self.queue.set_shuffle(true);
-                        self.play_from_list(
-                            &pl.tracks,
-                            0,
-                            Some(pl.id.clone()),
-                            QueueSource::Playlist,
-                            &ctx,
-                        );
+                let meta = if total_dur_text.is_empty() {
+                    format!("{} song(s)", pl.tracks.len())
+                } else {
+                    format!("{} song(s)  •  {total_dur_text}", pl.tracks.len())
+                };
+                ui.label(RichText::new(meta).size(12.5).color(TEXT_SECONDARY));
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    if !pl.tracks.is_empty() {
+                        let play_source = if visible_tracks.is_empty() {
+                            &pl.tracks
+                        } else {
+                            &visible_tracks
+                        };
+                        if ui.add(primary_white_pill_btn("▶ Play")).clicked() {
+                            self.queue.set_shuffle(false);
+                            self.play_from_list(
+                                play_source,
+                                0,
+                                Some(pl.id.clone()),
+                                QueueSource::Playlist,
+                                &ctx,
+                            );
+                        }
+                        if ui.add(secondary_pill_btn("Shuffle")).clicked() {
+                            self.queue.set_shuffle(true);
+                            self.play_from_list(
+                                play_source,
+                                0,
+                                Some(pl.id.clone()),
+                                QueueSource::Playlist,
+                                &ctx,
+                            );
+                        }
                     }
-                    if ui.add(primary_white_pill_btn("Play All")).clicked() {
-                        self.queue.set_shuffle(false);
-                        self.play_from_list(
-                            &pl.tracks,
-                            0,
-                            Some(pl.id.clone()),
-                            QueueSource::Playlist,
-                            &ctx,
-                        );
+                    if !is_renaming && ui.button("Rename").clicked() {
+                        self.renaming_playlist_id = Some(pl.id.clone());
+                        self.rename_input = pl.name.clone();
                     }
-                }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Delete").size(12.0).color(ERROR_TEXT))
+                                .fill(ERROR_BG)
+                                .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                        && let Ok(list) = self.store.delete_playlist(&pl.id)
+                    {
+                        self.playlists = list;
+                        self.view = ActiveView::Playlists;
+                        self.last_overlay_fp = None;
+                        self.show_toast("Playlist deleted", &ctx);
+                        deleted_playlist = true;
+                    }
+                });
             });
         });
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
+        if deleted_playlist {
+            return;
+        }
+
+        ui.add_space(14.0);
 
         if pl.tracks.is_empty() {
             ui.label(
@@ -5036,19 +5994,259 @@ impl MioTuneApp {
             return;
         }
 
+        // Inline Filter & Sort Toolbar
+        self.render_filter_sort_toolbar(
+            ui,
+            pl.tracks.len(),
+            visible_tracks.len(),
+            &format!("pl_filter_{}", pl.id),
+        );
+        ui.add_space(8.0);
+
+        if visible_tracks.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "No tracks matching \"{}\" in this playlist.",
+                    self.playlist_filter_query.trim()
+                ))
+                .size(13.0)
+                .color(TEXT_SECONDARY),
+            );
+            return;
+        }
+
         ScrollArea::vertical()
             .id_salt(("playlist_detail_scroll", playlist_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.render_track_list(
                     ui,
-                    &pl.tracks,
+                    &visible_tracks,
                     snap,
                     Some(&pl.id),
                     QueueSource::Playlist,
                     "playlist_detail",
                 );
             });
+    }
+
+    fn sync_playlist_filter_scope(&mut self, scope: &str) {
+        if self.playlist_filter_scope != scope {
+            self.playlist_filter_scope = scope.to_string();
+            self.playlist_filter_query.clear();
+            self.playlist_sort_mode = TrackSortMode::Custom;
+        }
+    }
+
+    /// Renders Spotify-style inline Filter pill (`Filter in playlist...`, `×` clear, match count)
+    /// and floating Sort dropdown menu (`Custom order`, `Title (A–Z)`, `Artist`, `Duration`).
+    fn render_filter_sort_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        total_count: usize,
+        visible_count: usize,
+        id_salt: &str,
+    ) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            // Left: Rounded Filter pill
+            Frame::new()
+                .fill(Color32::from_rgb(0x16, 0x16, 0x16))
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        paint_search_icon(ui.painter(), icon_rect.center(), TEXT_MUTED);
+
+                        let input_w = (ui.available_width() - 210.0).clamp(110.0, 260.0);
+                        ui.add_sized(
+                            vec2(input_w, 20.0),
+                            TextEdit::singleline(&mut self.playlist_filter_query)
+                                .hint_text("Filter in playlist...")
+                                .frame(Frame::NONE),
+                        );
+
+                        if !self.playlist_filter_query.is_empty() {
+                            let clear_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new("×").size(14.0).color(TEXT_SECONDARY),
+                                )
+                                .frame(false),
+                            );
+                            if clear_btn.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if clear_btn.on_hover_text("Clear filter").clicked() {
+                                self.playlist_filter_query.clear();
+                            }
+                        }
+                    });
+                });
+
+            if !self.playlist_filter_query.trim().is_empty() {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(BG_SURFACE_ELEVATED)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{visible_count} of {total_count} songs"))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+            }
+
+            // Right: Sleek Sort dropdown menu
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let menu_id = ui.make_persistent_id((id_salt, "sort_menu"));
+                let sort_btn = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!("Sort: {}  ▾", self.playlist_sort_mode.label()))
+                            .size(12.0)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(Color32::from_rgb(0x16, 0x16, 0x16))
+                    .stroke(Stroke::new(1.0, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(vec2(128.0, 28.0)),
+                );
+                if sort_btn.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                egui::Popup::menu(&sort_btn)
+                    .id(menu_id)
+                    .close_behavior(PopupCloseBehavior::CloseOnClick)
+                    .show(|ui| {
+                        ui.set_min_width(156.0);
+                        for mode in TrackSortMode::ALL {
+                            let selected = self.playlist_sort_mode == mode;
+                            let label = if selected {
+                                format!("✓  {}", mode.label())
+                            } else {
+                                format!("    {}", mode.label())
+                            };
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.5)
+                                        .color(if selected { ACCENT_RED } else { TEXT_PRIMARY }),
+                                )
+                                .fill(if selected {
+                                    ACCENT_RED_SOFT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(150.0, 26.0)),
+                            );
+                            if btn.clicked() {
+                                self.playlist_sort_mode = mode;
+                            }
+                        }
+                    });
+            });
+        });
+    }
+
+    /// Renders a crisp rounded 2x2 Mosaic Cover from up to 4 unique track artworks
+    /// (zero extra textures or RAM — reuses cached cover handles; falls back to 1 cover if < 4).
+    fn render_mosaic_cover(&mut self, ui: &mut egui::Ui, tracks: &[Track], dim: f32) {
+        let ctx = ui.ctx().clone();
+        let covers = select_mosaic_covers(tracks);
+        let (rect, _) = ui.allocate_exact_size(vec2(dim, dim), Sense::hover());
+
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+
+        if covers.len() >= 4 {
+            let half = dim * 0.5;
+            let quads = [
+                (
+                    egui::Rect::from_min_size(rect.min, vec2(half, half)),
+                    CornerRadius {
+                        nw: 10,
+                        ne: 0,
+                        sw: 0,
+                        se: 0,
+                    },
+                ),
+                (
+                    egui::Rect::from_min_size(rect.min + vec2(half, 0.0), vec2(half, half)),
+                    CornerRadius {
+                        nw: 0,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    },
+                ),
+                (
+                    egui::Rect::from_min_size(rect.min + vec2(0.0, half), vec2(half, half)),
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 0,
+                    },
+                ),
+                (
+                    egui::Rect::from_min_size(rect.min + vec2(half, half), vec2(half, half)),
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 0,
+                        se: 10,
+                    },
+                ),
+            ];
+            for ((url, fb), (q_rect, cr)) in covers.iter().take(4).zip(quads) {
+                if let Some(tex) = self.thumbs.get_or_request_with_fallback(
+                    url,
+                    fb.as_deref(),
+                    ImageKind::Cover,
+                    &ctx,
+                ) {
+                    ui.painter().add(
+                        egui::epaint::RectShape::filled(q_rect, cr, Color32::WHITE).with_texture(
+                            tex.id(),
+                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        ),
+                    );
+                } else {
+                    ui.painter().rect_filled(q_rect, cr, BG_SURFACE_ELEVATED);
+                }
+            }
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 18)),
+                egui::StrokeKind::Inside,
+            );
+        } else if let Some((url, fb)) = covers.first() {
+            if let Some(tex) = self.thumbs.get_or_request_with_fallback(
+                url,
+                fb.as_deref(),
+                ImageKind::Banner,
+                &ctx,
+            ) {
+                paint_rounded_texture(ui.painter(), rect, tex.id(), 10);
+            } else {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(10), BG_SURFACE_ELEVATED);
+                paint_music_note_icon(ui.painter(), rect.center(), dim * 0.32, TEXT_MUTED);
+            }
+        } else {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), BG_SURFACE_ELEVATED);
+            paint_music_note_icon(ui.painter(), rect.center(), dim * 0.32, TEXT_MUTED);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5489,53 +6687,121 @@ impl MioTuneApp {
             }
         }
 
-        if let Some((idx, action)) = pending
-            && let Some(track) = tracks.get(idx).cloned()
-        {
-            match action {
-                TrackRowAction::Play => {
-                    if source.is_fixed_list() || source == QueueSource::Artist {
-                        self.play_from_list(
-                            tracks,
-                            idx,
-                            owning_playlist_id.map(ToString::to_string),
-                            source,
-                            &ctx,
-                        );
-                    } else {
-                        // Search / Home / Live / Podcast: play selected track & auto-populate
-                        // YouTube Music Radio / Up Next just like legacy MioTune!
-                        self.play_single_with_autoplay(track, source, &ctx);
-                    }
+        if let Some((idx, action)) = pending {
+            self.handle_track_row_action(tracks, idx, action, owning_playlist_id, source, &ctx);
+        }
+    }
+
+    /// Responsive 2-column Quick Picks track grid used for `Listen Again` on wide viewports
+    /// (`>= 960px`), halving vertical scroll height so curated shelves appear immediately below.
+    fn render_track_grid_2col(
+        &mut self,
+        ui: &mut egui::Ui,
+        tracks: &[Track],
+        snap: &PlaybackSnapshot,
+        owning_playlist_id: Option<&str>,
+        source: QueueSource,
+        list_salt: &str,
+    ) {
+        let ctx = ui.ctx().clone();
+        let active_track_id = snap.track.as_ref().map(|t| t.id.as_str());
+        let show_remove = owning_playlist_id.is_some_and(|id| id != LIKED_PLAYLIST_ID);
+        let gap = 12.0_f32;
+        let col_w = ((ui.available_width() - gap) * 0.5).max(320.0);
+        let mut pending: Option<(usize, TrackRowAction)> = None;
+
+        for (pair_idx, pair) in tracks.chunks(2).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (offset, track) in pair.iter().enumerate() {
+                    let idx = pair_idx * 2 + offset;
+                    let is_current = active_track_id == Some(track.id.as_str());
+                    let is_liked = self.liked_ids.contains(&track.id);
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 56.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            if let Some(act) = self.render_track_row(
+                                ui,
+                                track,
+                                is_current,
+                                is_liked,
+                                show_remove,
+                                &snap.status,
+                                (list_salt, idx, track.id.as_str()),
+                            ) {
+                                pending = Some((idx, act));
+                            }
+                        },
+                    );
                 }
-                TrackRowAction::ToggleLike => {
-                    self.toggle_like(&track);
+            });
+        }
+
+        if let Some((idx, action)) = pending {
+            self.handle_track_row_action(tracks, idx, action, owning_playlist_id, source, &ctx);
+        }
+    }
+
+    fn handle_track_row_action(
+        &mut self,
+        tracks: &[Track],
+        idx: usize,
+        action: TrackRowAction,
+        owning_playlist_id: Option<&str>,
+        source: QueueSource,
+        ctx: &egui::Context,
+    ) {
+        let Some(track) = tracks.get(idx).cloned() else {
+            return;
+        };
+        match action {
+            TrackRowAction::Play => {
+                if source.is_fixed_list() || source == QueueSource::Artist {
+                    self.play_from_list(
+                        tracks,
+                        idx,
+                        owning_playlist_id.map(ToString::to_string),
+                        source,
+                        ctx,
+                    );
+                } else {
+                    // Search / Home / Live / Podcast: play selected track & auto-populate
+                    // YouTube Music Radio / Up Next just like legacy MioTune!
+                    self.play_single_with_autoplay(track, source, ctx);
                 }
-                TrackRowAction::PlayNext => {
-                    self.queue.play_next(track);
-                }
-                TrackRowAction::AddToQueue => {
-                    self.queue.enqueue(track);
-                }
-                TrackRowAction::AddToPlaylist => {
-                    self.add_playlist_modal.track = Some(track);
-                }
-                TrackRowAction::StartRadio => {
-                    self.start_radio_from_track(track, &ctx);
-                }
-                TrackRowAction::GoToArtist {
-                    artist_id,
-                    artist_name,
-                } => {
-                    self.open_artist_for_track(artist_id, artist_name, &ctx);
-                }
-                TrackRowAction::RemoveFromPlaylist => {
-                    if let Some(pl_id) = owning_playlist_id
-                        && let Ok(list) = self.store.remove_track_from_playlist(pl_id, &track.id)
-                    {
-                        self.playlists = list;
-                        self.last_overlay_fp = None;
-                    }
+            }
+            TrackRowAction::ToggleLike => {
+                self.toggle_like(&track, ctx);
+            }
+            TrackRowAction::PlayNext => {
+                self.queue.play_next(track);
+                self.show_toast("Playing next", ctx);
+            }
+            TrackRowAction::AddToQueue => {
+                self.queue.enqueue(track);
+                self.show_toast("Added to queue", ctx);
+            }
+            TrackRowAction::AddToPlaylist => {
+                self.add_playlist_modal.track = Some(track);
+            }
+            TrackRowAction::StartRadio => {
+                self.start_radio_from_track(track, ctx);
+                self.show_toast("Starting Radio...", ctx);
+            }
+            TrackRowAction::GoToArtist {
+                artist_id,
+                artist_name,
+            } => {
+                self.open_artist_for_track(artist_id, artist_name, ctx);
+            }
+            TrackRowAction::RemoveFromPlaylist => {
+                if let Some(pl_id) = owning_playlist_id
+                    && let Ok(list) = self.store.remove_track_from_playlist(pl_id, &track.id)
+                {
+                    self.playlists = list;
+                    self.last_overlay_fp = None;
+                    self.show_toast("Removed from playlist", ctx);
                 }
             }
         }
@@ -5595,10 +6861,15 @@ impl MioTuneApp {
                 .layout(Layout::left_to_right(Align::Center)),
         );
 
-        self.render_track_thumbnail(&mut child, track, vec2(44.0, 44.0));
+        self.render_track_thumbnail_with_hover(
+            &mut child,
+            track,
+            vec2(44.0, 44.0),
+            row_hovered && !is_current,
+        );
         child.add_space(10.0);
 
-        let right_reserve = 172.0;
+        let right_reserve = if is_current { 146.0 } else { 114.0 };
         let text_w = (child.available_width() - right_reserve).max(90.0);
 
         let mut action: Option<TrackRowAction> = None;
@@ -5760,17 +7031,49 @@ impl MioTuneApp {
 
             if is_current {
                 ui.add_space(6.0);
-                let badge = match status {
-                    PlaybackStatus::Loading => "Loading",
-                    PlaybackStatus::Playing => "Playing",
-                    PlaybackStatus::Paused => "Paused",
-                    PlaybackStatus::ReconnectingDevice => "Reconnecting",
-                    PlaybackStatus::Ended => "Ended",
-                    PlaybackStatus::Error(_) => "Error",
-                    PlaybackStatus::Idle => "",
-                };
-                if !badge.is_empty() {
-                    ui.label(RichText::new(badge).size(11.0).strong().color(ACCENT_RED));
+                match status {
+                    PlaybackStatus::Playing => {
+                        let (eq_rect, eq_resp) =
+                            ui.allocate_exact_size(vec2(16.0, 14.0), Sense::hover());
+                        let t = ui.ctx().input(|i| i.time);
+                        paint_eq_bars(ui.painter(), eq_rect, t, true, ACCENT_RED);
+                        eq_resp.on_hover_text("Playing");
+                    }
+                    PlaybackStatus::Paused => {
+                        let (eq_rect, eq_resp) =
+                            ui.allocate_exact_size(vec2(16.0, 14.0), Sense::hover());
+                        paint_eq_bars(
+                            ui.painter(),
+                            eq_rect,
+                            0.0,
+                            false,
+                            Color32::from_rgba_unmultiplied(0xFF, 0x00, 0x33, 145),
+                        );
+                        eq_resp.on_hover_text("Paused");
+                    }
+                    PlaybackStatus::Loading => {
+                        ui.label(RichText::new("Loading").size(11.0).strong().color(ACCENT_RED));
+                    }
+                    PlaybackStatus::ReconnectingDevice => {
+                        ui.label(
+                            RichText::new("Reconnecting")
+                                .size(11.0)
+                                .strong()
+                                .color(WARN_TEXT),
+                        );
+                    }
+                    PlaybackStatus::Ended => {
+                        ui.label(
+                            RichText::new("Ended")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                    PlaybackStatus::Error(_) => {
+                        ui.label(RichText::new("Error").size(11.0).strong().color(ERROR_TEXT));
+                    }
+                    PlaybackStatus::Idle => {}
                 }
             }
         });
@@ -5853,21 +7156,26 @@ impl MioTuneApp {
                 let p_frac = ((pointer.x - seek_hit_rect.min.x) / seek_w.max(1.0)).clamp(0.0, 1.0);
                 let target = (p_frac as f64) * duration;
 
-                // Paint hover time tooltip on the Tooltip overlay layer so Panel::bottom never clips it
+                // Paint sleek rounded hover time preview bubble on Tooltip layer so Panel::bottom never clips it
                 let tip_text = format_duration(target);
                 let tip_center = pos2(
-                    pointer.x.clamp(seek_hit_rect.min.x + 28.0, seek_hit_rect.max.x - 28.0),
-                    seek_hit_rect.min.y - 14.0,
+                    pointer.x.clamp(seek_hit_rect.min.x + 30.0, seek_hit_rect.max.x - 30.0),
+                    seek_hit_rect.min.y - 16.0,
                 );
-                let tip_bg = egui::Rect::from_center_size(tip_center, vec2(52.0, 20.0));
+                let tip_bg = egui::Rect::from_center_size(tip_center, vec2(54.0, 22.0));
                 let tip_painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
                     ui.make_persistent_id("seek_hover_tooltip"),
                 ));
+                tip_painter.rect_filled(
+                    tip_bg.expand(1.5),
+                    CornerRadius::same(11),
+                    Color32::from_black_alpha(110),
+                );
                 tip_painter.rect(
                     tip_bg,
-                    CornerRadius::same(4),
-                    BG_PRIMARY,
+                    CornerRadius::same(10),
+                    BG_SURFACE_ELEVATED,
                     Stroke::new(1.0, BORDER_STRONG),
                     egui::StrokeKind::Inside,
                 );
@@ -5895,17 +7203,66 @@ impl MioTuneApp {
         // Optional status strip for error / WASAPI device hot-swap recovery
         match &snap.status {
             PlaybackStatus::Error(msg) => {
+                let mut retry_clicked = false;
+                let friendly = friendly_playback_error(msg);
                 Frame::new()
                     .fill(ERROR_BG)
-                    .inner_margin(Margin::symmetric(16, 4))
+                    .inner_margin(Margin::symmetric(16, 5))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("Playback error: {msg}"))
-                                .size(11.5)
-                                .color(ERROR_TEXT),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&friendly)
+                                    .size(11.5)
+                                    .color(ERROR_TEXT),
+                            )
+                            .on_hover_text(msg);
+
+                            if snap.track.is_some() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("Retry")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(ACCENT_RED)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(vec2(54.0, 20.0)),
+                                    );
+                                    if btn.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if btn.clicked() {
+                                        retry_clicked = true;
+                                    }
+                                });
+                            }
+                        });
                     });
+
+                if retry_clicked
+                    && let Some(track) = snap.track.clone()
+                {
+                    let resume_at = if snap.duration_secs > 2.0
+                        && snap.position_secs > 1.0
+                        && snap.position_secs < snap.duration_secs - 2.0
+                    {
+                        snap.position_secs
+                    } else {
+                        0.0
+                    };
+                    let effective_q = resolve_effective_bitrate(self.user_bitrate_pref, &track);
+                    self.pending_resume_track = None;
+                    self.dragging_seek_secs = None;
+                    self.last_error_track_id = None;
+                    self.consecutive_autoplay_errors = 0;
+                    self.audio.play_track_at(track, effective_q, resume_at, true);
+                    self.last_overlay_fp = None;
+                    ctx.request_repaint();
+                }
             }
             PlaybackStatus::ReconnectingDevice => {
                 Frame::new()
@@ -5937,6 +7294,10 @@ impl MioTuneApp {
                 let total_w = ui.available_width();
                 let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, 56.0), Sense::hover());
 
+                // Subtle ambient cover-art glow bleeding softly across the left of the player bar
+                let full_bar_rect = bar_rect.expand2(vec2(16.0, 8.0));
+                paint_player_bar_ambient_glow(ui.painter(), full_bar_rect, self.ambient_rgb);
+
                 let center_w = 290.0_f32.min((total_w - 300.0).max(200.0));
                 let cx = bar_rect.center().x;
                 let center_rect = egui::Rect::from_center_size(
@@ -5960,12 +7321,50 @@ impl MioTuneApp {
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     left_ui.set_clip_rect(left_rect);
-                    let thumb_url = snap
-                        .track
-                        .as_ref()
-                        .map(|t| t.thumbnail.as_str())
-                        .unwrap_or("");
-                    self.render_thumbnail(&mut left_ui, thumb_url, vec2(46.0, 46.0), ImageKind::Cover);
+                    if let Some(ref tr) = snap.track {
+                        let (cov_rect, cov_resp) =
+                            left_ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
+                        let fallback = if !tr.id.trim().is_empty() {
+                            Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", tr.id))
+                        } else {
+                            None
+                        };
+                        if let Some(tex) = self.thumbs.get_or_request_with_fallback(
+                            &tr.thumbnail,
+                            fallback.as_deref(),
+                            ImageKind::Cover,
+                            &ctx,
+                        ) {
+                            paint_rounded_texture(left_ui.painter(), cov_rect, tex.id(), 6);
+                        } else {
+                            left_ui.painter().rect_filled(
+                                cov_rect,
+                                CornerRadius::same(6),
+                                BG_SURFACE_ELEVATED,
+                            );
+                            paint_music_note_icon(
+                                left_ui.painter(),
+                                cov_rect.center(),
+                                20.0,
+                                theme::TEXT_MUTED,
+                            );
+                        }
+                        if cov_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if cov_resp.on_hover_text("Toggle Now Playing View").clicked() {
+                            if self.show_queue_drawer
+                                && self.right_panel_tab == RightPanelTab::NowPlaying
+                            {
+                                self.show_queue_drawer = false;
+                            } else {
+                                self.show_queue_drawer = true;
+                                self.right_panel_tab = RightPanelTab::NowPlaying;
+                            }
+                        }
+                    } else {
+                        self.render_thumbnail(&mut left_ui, "", vec2(46.0, 46.0), ImageKind::Cover);
+                    }
                     left_ui.add_space(10.0);
                     left_ui.vertical(|ui| {
                         let title = snap
@@ -6373,13 +7772,15 @@ impl MioTuneApp {
                     }
 
                     // Up Next Queue drawer toggle
+                    let queue_active =
+                        self.show_queue_drawer && self.right_panel_tab == RightPanelTab::Queue;
                     let (q_rect, q_resp) =
                         right_ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    if q_resp.hovered() || self.show_queue_drawer {
+                    if q_resp.hovered() || queue_active {
                         right_ui.painter().circle_filled(
                             q_rect.center(),
                             13.0,
-                            if self.show_queue_drawer {
+                            if queue_active {
                                 ACCENT_RED_SOFT
                             } else {
                                 BG_SURFACE_HOVER
@@ -6392,14 +7793,91 @@ impl MioTuneApp {
                     paint_queue_icon(
                         right_ui.painter(),
                         q_rect.center(),
-                        if self.show_queue_drawer {
+                        if queue_active {
                             ACCENT_RED
                         } else {
                             TEXT_SECONDARY
                         },
                     );
-                    if q_resp.on_hover_text("Up Next Queue").clicked() {
-                        self.show_queue_drawer = !self.show_queue_drawer;
+                    if q_resp.on_hover_text("Queue").clicked() {
+                        if queue_active {
+                            self.show_queue_drawer = false;
+                        } else {
+                            self.show_queue_drawer = true;
+                            self.right_panel_tab = RightPanelTab::Queue;
+                        }
+                    }
+
+                    // Spotify-style Now Playing right panel toggle
+                    let np_active =
+                        self.show_queue_drawer && self.right_panel_tab == RightPanelTab::NowPlaying;
+                    let (np_rect, np_resp) =
+                        right_ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    if np_resp.hovered() || np_active {
+                        right_ui.painter().circle_filled(
+                            np_rect.center(),
+                            13.0,
+                            if np_active {
+                                ACCENT_RED_SOFT
+                            } else {
+                                BG_SURFACE_HOVER
+                            },
+                        );
+                    }
+                    if np_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    paint_now_playing_panel_icon(
+                        right_ui.painter(),
+                        np_rect.center(),
+                        if np_active { ACCENT_RED } else { TEXT_SECONDARY },
+                        np_active,
+                    );
+                    if np_resp.on_hover_text("Now Playing View").clicked() {
+                        if np_active {
+                            self.show_queue_drawer = false;
+                        } else {
+                            self.show_queue_drawer = true;
+                            self.right_panel_tab = RightPanelTab::NowPlaying;
+                        }
+                    }
+
+                    // Synced Lyrics toggle button
+                    let lyrics_active = self.view == ActiveView::Lyrics;
+                    let (lyr_rect, lyr_resp) =
+                        right_ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    if lyr_resp.hovered() || lyrics_active {
+                        right_ui.painter().circle_filled(
+                            lyr_rect.center(),
+                            13.0,
+                            if lyrics_active {
+                                ACCENT_RED_SOFT
+                            } else {
+                                BG_SURFACE_HOVER
+                            },
+                        );
+                    }
+                    if lyr_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    paint_lyrics_icon(
+                        right_ui.painter(),
+                        lyr_rect.center(),
+                        if lyrics_active {
+                            ACCENT_RED
+                        } else if has_track {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_MUTED
+                        },
+                        lyrics_active,
+                    );
+                    if lyr_resp.on_hover_text("Lyrics").clicked() && (has_track || lyrics_active) {
+                        if lyrics_active {
+                            self.navigate_back();
+                        } else {
+                            self.navigate_to(ActiveView::Lyrics);
+                        }
                     }
 
                     // Add current track to Playlist + Like
@@ -6452,7 +7930,7 @@ impl MioTuneApp {
                             .on_hover_text(if is_liked { "Unlike" } else { "Like" })
                             .clicked()
                         {
-                            self.toggle_like(cur);
+                            self.toggle_like(cur, &ctx);
                         }
                     }
                 }
@@ -6463,17 +7941,30 @@ impl MioTuneApp {
     // Thumbnails & Circular Avatar
     // -------------------------------------------------------------------------
     fn render_track_thumbnail(&mut self, ui: &mut egui::Ui, track: &Track, size: Vec2) {
+        self.render_track_thumbnail_with_hover(ui, track, size, false);
+    }
+
+    fn render_track_thumbnail_with_hover(
+        &mut self,
+        ui: &mut egui::Ui,
+        track: &Track,
+        size: Vec2,
+        show_hover_play: bool,
+    ) {
         let fallback = if !track.id.trim().is_empty() {
             Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id))
         } else {
             None
         };
-        self.render_thumbnail_with_fallback(
+        let corner = if size.x >= 96.0 { 10 } else { 6 };
+        self.render_thumbnail_rounded(
             ui,
             &track.thumbnail,
             fallback.as_deref(),
             size,
             ImageKind::Cover,
+            corner,
+            show_hover_play,
         );
     }
 
@@ -6489,6 +7980,21 @@ impl MioTuneApp {
         size: Vec2,
         kind: ImageKind,
     ) {
+        let corner = if size.x >= 96.0 { 10 } else { 6 };
+        self.render_thumbnail_rounded(ui, url, fallback_url, size, kind, corner, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_thumbnail_rounded(
+        &mut self,
+        ui: &mut egui::Ui,
+        url: &str,
+        fallback_url: Option<&str>,
+        size: Vec2,
+        kind: ImageKind,
+        corner_radius: u8,
+        show_hover_play: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
 
@@ -6502,15 +8008,18 @@ impl MioTuneApp {
             .thumbs
             .get_or_request_with_fallback(url, fallback_url, kind, &ctx)
         {
-            ui.painter().image(
-                tex.id(),
-                rect,
-                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            paint_rounded_texture(ui.painter(), rect, tex.id(), corner_radius);
         } else {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), BG_SURFACE_ELEVATED);
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(corner_radius),
+                BG_SURFACE_ELEVATED,
+            );
             paint_music_note_icon(ui.painter(), rect.center(), size.y * 0.45, theme::TEXT_MUTED);
+        }
+
+        if show_hover_play {
+            paint_hover_play_overlay(ui.painter(), rect, corner_radius);
         }
     }
 
@@ -6675,6 +8184,9 @@ impl eframe::App for MioTuneApp {
             if snap.track.is_some() && ctx.input(|i| i.key_pressed(Key::Space)) {
                 self.toggle_play_pause_or_resume(&ctx);
             }
+            if self.view == ActiveView::Lyrics && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.navigate_back();
+            }
             if ctx.input(|i| i.key_pressed(Key::M) && i.modifiers == Modifiers::NONE) {
                 if snap.volume <= 0.005 {
                     self.audio
@@ -6687,13 +8199,68 @@ impl eframe::App for MioTuneApp {
             }
         }
 
-        // Smooth UI repaint while playing/loading/importing; 0% CPU when idle/paused
-        if self.window_visible
-            && (matches!(
+        // Smoothly interpolate ambient glow RGB toward the active track's cover accent color
+        let target_ambient = if let Some(ref tr) = snap.track {
+            let fallback = if !tr.id.trim().is_empty() {
+                Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", tr.id))
+            } else {
+                None
+            };
+            if let Some(col) = self.thumbs.ambient_color_for(
+                &tr.thumbnail,
+                fallback.as_deref(),
+                ImageKind::Cover,
+            ) {
+                [col.r() as f32, col.g() as f32, col.b() as f32]
+            } else {
+                // Soft fallback crimson while the thumbnail is still loading
+                [96.0, 18.0, 34.0]
+            }
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.01, 0.1);
+        let lerp_t = (dt * 7.5).clamp(0.08, 0.35);
+        let mut ambient_transitioning = false;
+        for c in 0..3 {
+            let diff = target_ambient[c] - self.ambient_rgb[c];
+            if diff.abs() > 0.75 {
+                self.ambient_rgb[c] += diff * lerp_t;
+                ambient_transitioning = true;
+            } else {
+                self.ambient_rgb[c] = target_ambient[c];
+            }
+        }
+
+        // Zero-cost Polish: Dynamic Window Title (`<Title> — <Artist> | MioTune`), sent only on change
+        let desired_title = format_window_title(snap.track.as_ref(), &snap.status);
+        if desired_title != self.last_window_title {
+            self.last_window_title = desired_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        }
+
+        // Expire finished toast cleanly so idle CPU returns immediately to 0%
+        let toast_active = if let Some((_, created)) = self.toast {
+            if created.elapsed() >= Duration::from_millis(TOAST_DURATION_MS) {
+                self.toast = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        // Smooth UI repaint while playing (~15 fps for EQ bars), ambient transition, toast, or loading;
+        // strictly 0% CPU when paused, idle, ended, errored, or hidden in System Tray!
+        if self.window_visible {
+            if matches!(snap.status, PlaybackStatus::Playing) {
+                ctx.request_repaint_after(Duration::from_millis(66));
+            } else if ambient_transitioning || toast_active {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else if matches!(
                 snap.status,
-                PlaybackStatus::Playing
-                    | PlaybackStatus::Loading
-                    | PlaybackStatus::ReconnectingDevice
+                PlaybackStatus::Loading | PlaybackStatus::ReconnectingDevice
             ) || self.search_loading
                 || self.trending_loading
                 || self.recommended_loading
@@ -6705,11 +8272,13 @@ impl eframe::App for MioTuneApp {
                 || self.remote_playlist_loading
                 || self.quick_play_loading_card_id.is_some()
                 || self.radio_loading
+                || self.lyrics_loading_track_id.is_some()
                 || self.settings_modal.update_checking
                 || self.settings_modal.update_downloading
-                || self.import_ui.is_importing)
-        {
-            ctx.request_repaint_after(Duration::from_millis(200));
+                || self.import_ui.is_importing
+            {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
 
         // 1. 100% Full-Width Topbar (`#030303`)
@@ -6745,14 +8314,14 @@ impl eframe::App for MioTuneApp {
                 self.render_sidebar(ui);
             });
 
-        // 4. Optional Right Up Next Queue Drawer (`280px`)
+        // 4. Optional Right Sidebar (`296px`: Now Playing View | Up Next Queue)
         if self.show_queue_drawer {
             egui::Panel::right("miotune_queue_drawer")
-                .exact_size(280.0)
+                .exact_size(296.0)
                 .frame(
                     Frame::new()
                         .fill(Color32::from_rgb(0x0B, 0x0B, 0x0B))
-                        .inner_margin(Margin::symmetric(12, 10))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
                 )
                 .show(ui, |ui| {
@@ -6760,7 +8329,7 @@ impl eframe::App for MioTuneApp {
                 });
         }
 
-        // 5. Central Content Area (`#030303`)
+        // 5. Central Content Area (`#030303`) with subtle dynamic Ambient Color Glow at top
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -6768,6 +8337,10 @@ impl eframe::App for MioTuneApp {
                     .inner_margin(Margin::symmetric(20, 14)),
             )
             .show(ui, |ui| {
+                if self.view != ActiveView::Lyrics {
+                    let glow_rect = ui.max_rect().expand2(vec2(20.0, 14.0));
+                    paint_ambient_top_glow(ui.painter(), glow_rect, self.ambient_rgb);
+                }
                 self.render_central_view(ui, &snap);
             });
 
@@ -6782,6 +8355,16 @@ impl eframe::App for MioTuneApp {
         render_settings_modal(&ctx, &mut self.settings_modal, &mut modal_actions);
         if !modal_actions.is_empty() {
             self.handle_modal_actions(modal_actions, &ctx);
+        }
+
+        // 7. Subtle Micro Toast overlay floating right above the Bottom Player Bar
+        if let Some((ref text, created)) = self.toast {
+            paint_micro_toast(
+                &ctx,
+                ui.make_persistent_id("miotune_micro_toast"),
+                text,
+                created.elapsed().as_secs_f32(),
+            );
         }
     }
 
@@ -6804,7 +8387,8 @@ fn persistable_view_key(view: &ActiveView) -> Option<String> {
         ActiveView::SearchResults
         | ActiveView::RemotePlaylist(_)
         | ActiveView::Artist(_)
-        | ActiveView::Album(_) => None,
+        | ActiveView::Album(_)
+        | ActiveView::Lyrics => None,
     }
 }
 
@@ -6881,6 +8465,312 @@ fn format_cache_summary(cache: &RollingCache) -> String {
         format!("{max_mb} MB")
     };
     format!("{used_mb:.1} MB / {cap_str} ({} track(s))", stats.file_count)
+}
+
+/// Converts raw playback error strings into a concise user-facing label (full raw text stays on hover).
+fn friendly_playback_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("410") {
+        "Stream session expired or blocked — click Retry to reconnect.".to_string()
+    } else if lower.contains("age-restricted") || lower.contains("confirm your age") {
+        "This track is age-restricted on YouTube.".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Connection timed out while loading audio — click Retry.".to_string()
+    } else if lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("connection")
+    {
+        "Network error while streaming audio — check your connection and Retry.".to_string()
+    } else if lower.contains("no audio") || lower.contains("all api providers failed") {
+        "Audio stream is temporarily unavailable for this track.".to_string()
+    } else {
+        format!("Playback error: {raw}")
+    }
+}
+
+/// Paints 3 crisp equalizer bars inside `rect` (animated smoothly when playing, static when paused).
+fn paint_eq_bars(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    time_secs: f64,
+    animated: bool,
+    color: Color32,
+) {
+    let bar_w = 3.0_f32;
+    let gap = 2.5_f32;
+    let total_w = bar_w * 3.0 + gap * 2.0;
+    let start_x = rect.center().x - total_w * 0.5;
+    let max_h = rect.height().max(8.0);
+    let bottom_y = rect.max.y;
+
+    let heights = if animated {
+        let h0 = 0.30 + 0.70 * ((time_secs * 6.8).sin() * 0.5 + 0.5) as f32;
+        let h1 = 0.30 + 0.70 * ((time_secs * 8.4 + 1.9).sin() * 0.5 + 0.5) as f32;
+        let h2 = 0.30 + 0.70 * ((time_secs * 7.5 + 3.7).sin() * 0.5 + 0.5) as f32;
+        [h0, h1, h2]
+    } else {
+        [0.42, 0.72, 0.52]
+    };
+
+    for (i, frac) in heights.into_iter().enumerate() {
+        let x = start_x + i as f32 * (bar_w + gap);
+        let h = (max_h * frac).max(3.0);
+        let bar = egui::Rect::from_min_max(pos2(x, bottom_y - h), pos2(x + bar_w, bottom_y));
+        painter.rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+/// Paints a smooth vertical GPU-accelerated gradient wash across the top of the Central Panel
+/// tinted by the active cover art's ambient color (0 extra textures, 0 blur passes).
+fn paint_ambient_top_glow(painter: &egui::Painter, panel_rect: egui::Rect, rgb: [f32; 3]) {
+    let r = rgb[0].round().clamp(0.0, 255.0) as u8;
+    let g = rgb[1].round().clamp(0.0, 255.0) as u8;
+    let b = rgb[2].round().clamp(0.0, 255.0) as u8;
+    if r == 0 && g == 0 && b == 0 {
+        return;
+    }
+
+    let glow_h = 220.0_f32.min(panel_rect.height());
+    let mid_y = panel_rect.min.y + glow_h * 0.45;
+    let end_y = panel_rect.min.y + glow_h;
+
+    let top_col = Color32::from_rgba_unmultiplied(r, g, b, 46);
+    let mid_col = Color32::from_rgba_unmultiplied(r, g, b, 16);
+    let end_col = Color32::from_rgba_unmultiplied(r, g, b, 0);
+
+    let mut mesh = egui::Mesh::default();
+    let x0 = panel_rect.min.x;
+    let x1 = panel_rect.max.x;
+    let uv = egui::epaint::WHITE_UV;
+
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x0, panel_rect.min.y), uv, color: top_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x1, panel_rect.min.y), uv, color: top_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x0, mid_y), uv, color: mid_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x1, mid_y), uv, color: mid_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x0, end_y), uv, color: end_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x1, end_y), uv, color: end_col });
+
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a soft horizontal ambient tint behind the left album-cover section of the Player Bar.
+fn paint_player_bar_ambient_glow(painter: &egui::Painter, bar_rect: egui::Rect, rgb: [f32; 3]) {
+    let r = rgb[0].round().clamp(0.0, 255.0) as u8;
+    let g = rgb[1].round().clamp(0.0, 255.0) as u8;
+    let b = rgb[2].round().clamp(0.0, 255.0) as u8;
+    if r == 0 && g == 0 && b == 0 {
+        return;
+    }
+
+    let glow_w = (bar_rect.width() * 0.42).clamp(240.0, 520.0);
+    let x0 = bar_rect.min.x;
+    let x1 = (x0 + glow_w).min(bar_rect.max.x);
+    let y0 = bar_rect.min.y;
+    let y1 = bar_rect.max.y;
+
+    let left_col = Color32::from_rgba_unmultiplied(r, g, b, 34);
+    let right_col = Color32::from_rgba_unmultiplied(r, g, b, 0);
+
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x0, y0), uv, color: left_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x1, y0), uv, color: right_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x0, y1), uv, color: left_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x1, y1), uv, color: right_col });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a richer moody ambient backdrop behind the full Synced Lyrics stage.
+fn paint_lyrics_ambient_backdrop(painter: &egui::Painter, rect: egui::Rect, rgb: [f32; 3]) {
+    let mut r = rgb[0].round().clamp(0.0, 255.0) as u8;
+    let mut g = rgb[1].round().clamp(0.0, 255.0) as u8;
+    let mut b = rgb[2].round().clamp(0.0, 255.0) as u8;
+    if r == 0 && g == 0 && b == 0 {
+        r = 74;
+        g = 18;
+        b = 42;
+    }
+
+    let top_col = Color32::from_rgba_unmultiplied(r, g, b, 78);
+    let mid_col = Color32::from_rgba_unmultiplied(r, g, b, 34);
+    let bot_col = Color32::from_rgba_unmultiplied(r, g, b, 8);
+    let mid_y = rect.min.y + rect.height() * 0.48;
+
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.min.x, rect.min.y), uv, color: top_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.max.x, rect.min.y), uv, color: top_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.min.x, mid_y), uv, color: mid_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.max.x, mid_y), uv, color: mid_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.min.x, rect.max.y), uv, color: bot_col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: pos2(rect.max.x, rect.max.y), uv, color: bot_col });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a smooth fading bottom-center Micro Toast pill above the player bar.
+fn paint_micro_toast(ctx: &egui::Context, id: egui::Id, text: &str, elapsed_secs: f32) {
+    let total = TOAST_DURATION_MS as f32 / 1000.0;
+    if elapsed_secs >= total {
+        return;
+    }
+    let alpha_frac = if elapsed_secs < 0.14 {
+        (elapsed_secs / 0.14).clamp(0.0, 1.0)
+    } else if elapsed_secs > total - 0.32 {
+        ((total - elapsed_secs) / 0.32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id));
+    let font = egui::FontId::proportional(12.5);
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        font,
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, (alpha_frac * 255.0) as u8),
+    );
+    let pad = vec2(16.0, 8.0);
+    let box_size = galley.size() + pad * 2.0;
+    let center = pos2(screen.center().x, screen.max.y - 102.0);
+    let rect = egui::Rect::from_center_size(center, box_size);
+    let bg_a = (alpha_frac * 238.0).round() as u8;
+    let stroke_a = (alpha_frac * 180.0).round() as u8;
+    painter.rect(
+        rect,
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(0x1E, 0x1E, 0x1E, bg_a),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x42, 0x42, 0x42, stroke_a)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, Color32::WHITE);
+}
+
+/// Filters `tracks` by case-insensitive substring against title/artist and returns matching
+/// original indices sorted according to `sort` (preserving original relative order for ties).
+pub fn filter_and_sort_track_indices(
+    tracks: &[Track],
+    query: &str,
+    sort: TrackSortMode,
+) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let mut indices: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            if q.is_empty() {
+                return true;
+            }
+            t.title.to_lowercase().contains(&q) || t.artist.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    match sort {
+        TrackSortMode::Custom => {}
+        TrackSortMode::TitleAsc => {
+            indices.sort_by(|&a, &b| {
+                tracks[a]
+                    .title
+                    .to_lowercase()
+                    .cmp(&tracks[b].title.to_lowercase())
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        TrackSortMode::ArtistAsc => {
+            indices.sort_by(|&a, &b| {
+                tracks[a]
+                    .artist
+                    .to_lowercase()
+                    .cmp(&tracks[b].artist.to_lowercase())
+                    .then_with(|| {
+                        tracks[a]
+                            .title
+                            .to_lowercase()
+                            .cmp(&tracks[b].title.to_lowercase())
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        TrackSortMode::DurationAsc => {
+            indices.sort_by(|&a, &b| {
+                tracks[a]
+                    .duration_secs
+                    .cmp(&tracks[b].duration_secs)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+    }
+
+    indices
+}
+
+/// Selects up to 4 distinct cover URLs (with `hqdefault.jpg` fallbacks) for a Playlist 2x2 Mosaic.
+pub fn select_mosaic_covers(tracks: &[Track]) -> Vec<(String, Option<String>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(4);
+    for t in tracks {
+        let fb = if !t.id.trim().is_empty() {
+            Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", t.id))
+        } else {
+            None
+        };
+        let key = if !t.thumbnail.trim().is_empty() {
+            t.thumbnail.trim().to_string()
+        } else if let Some(ref f) = fb {
+            f.clone()
+        } else {
+            continue;
+        };
+        if seen.insert(key) {
+            out.push((t.thumbnail.clone(), fb));
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Formats total playlist duration into a human-friendly string (e.g. `"2 hr 34 min"` or `"41 min"`).
+pub fn format_total_duration_human(tracks: &[Track]) -> String {
+    let total_secs: i64 = tracks.iter().map(|t| t.duration_secs.max(0)).sum();
+    if total_secs <= 0 {
+        return String::new();
+    }
+    let total_mins = (total_secs + 30) / 60;
+    let hrs = total_mins / 60;
+    let mins = total_mins % 60;
+    if hrs > 0 && mins > 0 {
+        format!("{hrs} hr {mins} min")
+    } else if hrs > 0 {
+        format!("{hrs} hr")
+    } else if total_mins > 0 {
+        format!("{total_mins} min")
+    } else {
+        format!("{total_secs} sec")
+    }
+}
+
+/// Builds the dynamic native Windows title string (`<Title> — <Artist> | MioTune` when active).
+pub fn format_window_title(track: Option<&Track>, status: &PlaybackStatus) -> String {
+    if matches!(status, PlaybackStatus::Idle) {
+        return "MioTune".to_string();
+    }
+    let Some(t) = track else {
+        return "MioTune".to_string();
+    };
+    let title = t.title.trim();
+    let artist = t.artist.trim();
+    if title.is_empty() {
+        "MioTune".to_string()
+    } else if artist.is_empty() || artist == "Unknown Artist" {
+        format!("{title} | MioTune")
+    } else {
+        format!("{title} — {artist} | MioTune")
+    }
 }
 
 /// Formats seconds into `M:SS` or `H:MM:SS`.

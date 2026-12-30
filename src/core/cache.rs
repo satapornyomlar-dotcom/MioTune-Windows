@@ -1,4 +1,4 @@
-use crate::core::{BitrateQuality, CompositeProvider, CoreError, MusicProvider};
+use crate::core::{BitrateQuality, CompositeProvider, CoreError};
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,6 +64,7 @@ struct ActiveDownload {
     mime_type: String,
     stream_url: String,
     user_agent: Option<String>,
+    visitor_data: Option<String>,
     written_bytes: AtomicU64,
     finished: AtomicBool,
     failed: AtomicBool,
@@ -119,6 +120,7 @@ struct OnDemandStream {
     mime_type: String,
     stream_url: AsyncRwLock<String>,
     user_agent: AsyncRwLock<Option<String>>,
+    visitor_data: AsyncRwLock<Option<String>>,
     last_refresh: AsyncMutex<Option<Instant>>,
     cancelled: AtomicBool,
     last_read_chunk: AtomicU64,
@@ -226,6 +228,7 @@ impl RollingCache {
         stream_url: String,
         mime_type: String,
         user_agent: Option<String>,
+        visitor_data: Option<String>,
         content_length: Option<u64>,
         duration_secs: i64,
     ) {
@@ -250,6 +253,7 @@ impl RollingCache {
                     &stream_url,
                     &mime_type,
                     user_agent.as_deref(),
+                    visitor_data.as_deref(),
                     content_length,
                     duration_secs,
                     true,
@@ -342,6 +346,7 @@ impl RollingCache {
         stream_url: &str,
         mime_type: &str,
         user_agent: Option<&str>,
+        visitor_data: Option<&str>,
         content_length: Option<u64>,
         duration_secs: i64,
         cancel_others: bool,
@@ -381,6 +386,7 @@ impl RollingCache {
             && !existing.cancelled.load(Ordering::Acquire) {
                 *existing.stream_url.write().await = stream_url.to_string();
                 *existing.user_agent.write().await = user_agent.map(ToString::to_string);
+                *existing.visitor_data.write().await = visitor_data.map(ToString::to_string);
                 let total = self.stats().total_bytes;
                 return Ok(CacheResult {
                     key,
@@ -498,6 +504,7 @@ impl RollingCache {
                 mime_type: clean_mime,
                 stream_url: AsyncRwLock::new(stream_url.to_string()),
                 user_agent: AsyncRwLock::new(user_agent.map(ToString::to_string)),
+                visitor_data: AsyncRwLock::new(visitor_data.map(ToString::to_string)),
                 last_refresh: AsyncMutex::new(None),
                 cancelled: AtomicBool::new(false),
                 last_read_chunk: AtomicU64::new(0),
@@ -567,6 +574,7 @@ impl RollingCache {
             mime_type: clean_mime,
             stream_url: stream_url.to_string(),
             user_agent: user_agent.map(ToString::to_string),
+            visitor_data: visitor_data.map(ToString::to_string),
             written_bytes: AtomicU64::new(first_len),
             finished: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -589,6 +597,7 @@ impl RollingCache {
             const RETRY_DELAYS_MS: [u64; 5] = [500, 1000, 2000, 3500, 5000];
             let mut cur_url = active.stream_url.clone();
             let mut cur_ua = active.user_agent.clone();
+            let mut cur_vd = active.visitor_data.clone();
             let mut refresh_count: u8 = 0;
             let mut offset = first_len;
             let mut ok = true;
@@ -624,11 +633,15 @@ impl RollingCache {
                             chunk_ok = true;
                             break;
                         }
-                        Ok(r) if matches!(r.status().as_u16(), 403 | 410) && refresh_count < 2 => {
+                        Ok(r) if matches!(r.status().as_u16(), 403 | 410) && refresh_count < 3 => {
                             refresh_count += 1;
                             if let Some(provider) = &cache_ref.provider
                                 && let Ok(sel) = provider
-                                    .get_audio_stream(&bg_video_id, quality)
+                                    .refresh_audio_stream_after_403(
+                                        &bg_video_id,
+                                        quality,
+                                        cur_vd.as_deref(),
+                                    )
                                     .await
                                 {
                                     let new_mime = sel
@@ -648,6 +661,7 @@ impl RollingCache {
                                     if mime_matches && size_matches {
                                         cur_url = sel.stream.url;
                                         cur_ua = sel.stream.user_agent;
+                                        cur_vd = sel.stream.visitor_data;
                                         continue;
                                     }
                                     // Refreshed stream uses a different format/size; abort cleanly so frontend restarts from byte 0
@@ -758,25 +772,26 @@ impl RollingCache {
         })
     }
 
-    async fn try_refresh_stream_url(&self, stream: &OnDemandStream) -> bool {
+    async fn try_refresh_stream_url(&self, stream: &OnDemandStream, failed_url: &str) -> bool {
         let Some(provider) = &self.provider else {
             return false;
         };
 
         let mut last_guard = stream.last_refresh.lock().await;
-        if let Some(prev) = *last_guard
-            && prev.elapsed() < Duration::from_secs(8) {
-                // Another task refreshed very recently; reuse the freshly updated URL
-                return true;
-            }
+        if stream.stream_url.read().await.as_str() != failed_url {
+            // Another concurrent chunk task already rotated the URL for this stream.
+            return true;
+        }
 
+        let failed_vd = stream.visitor_data.read().await.clone();
         match provider
-            .get_audio_stream(&stream.video_id, stream.quality)
+            .refresh_audio_stream_after_403(&stream.video_id, stream.quality, failed_vd.as_deref())
             .await
         {
             Ok(selection) => {
                 *stream.stream_url.write().await = selection.stream.url;
                 *stream.user_agent.write().await = selection.stream.user_agent;
+                *stream.visitor_data.write().await = selection.stream.visitor_data;
                 *last_guard = Some(Instant::now());
                 true
             }
@@ -825,10 +840,10 @@ impl RollingCache {
         }
 
         // We own the fetch for `chunk_idx` — ensure `in_flight` is always cleared on exit.
-        let mut refreshed_once = false;
+        let mut refresh_count = 0usize;
         let mut fetched: Option<Vec<u8>> = None;
 
-        for attempt in 0..4 {
+        for attempt in 0..5 {
             if stream.cancelled.load(Ordering::Acquire) {
                 break;
             }
@@ -857,15 +872,15 @@ impl RollingCache {
                             break;
                         }
                 }
-                Ok(resp) if matches!(resp.status().as_u16(), 403 | 410) && !refreshed_once => {
-                    refreshed_once = true;
-                    if self.try_refresh_stream_url(stream).await {
+                Ok(resp) if matches!(resp.status().as_u16(), 403 | 410) && refresh_count < 3 => {
+                    refresh_count += 1;
+                    if self.try_refresh_stream_url(stream, &url).await {
                         continue;
                     }
                     break;
                 }
                 _ => {
-                    if attempt < 3 {
+                    if attempt < 4 {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }

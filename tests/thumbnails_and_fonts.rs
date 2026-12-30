@@ -2,7 +2,7 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use miotune_windows::ui::{
     BoundedLruStore, ImageKind, MAX_BANNER_DIM, MAX_COVER_DIM, MAX_TEXTURE_CACHE_ENTRIES,
     SystemFontManager, WINDOWS_FONTS_DIR, contains_cjk, decode_and_resize_rgba,
-    load_base_system_fonts_from_dir, load_system_fonts_from_dir,
+    extract_ambient_color, load_base_system_fonts_from_dir, load_system_fonts_from_dir,
 };
 use std::io::Cursor;
 use std::path::Path;
@@ -186,4 +186,31 @@ fn lazy_cjk_font_skips_msyh_at_startup_and_loads_once_on_first_cjk() {
     assert!(mgr.is_korean_loaded());
     assert!(mgr.font_definitions().font_data.contains_key("malgun_gothic_kr"));
     assert!(!mgr.ensure_cjk_for_text("아이유 - 밤편지", None));
+}
+
+#[test]
+fn ambient_color_extractor_picks_vivid_clamped_tint_and_handles_monochrome() {
+    // 1. Vivid blue cover -> blue channel dominates, brightness clamped to dark-theme-safe range
+    let mut blue_rgba = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        blue_rgba.extend_from_slice(&[20, 90, 240, 255]);
+    }
+    let blue_col = extract_ambient_color(&blue_rgba, 16, 16).unwrap();
+    assert!(
+        blue_col.b() > blue_col.r() && blue_col.b() > blue_col.g(),
+        "expected blue-dominant ambient tint, got {blue_col:?}"
+    );
+    assert!(
+        blue_col.b() <= 195,
+        "ambient brightness should be clamped for dark UI readability, got {blue_col:?}"
+    );
+
+    // 2. Pure black cover -> returns subtle non-zero slate fallback instead of failing
+    let black_rgba = [0u8, 0, 0, 255].repeat(16 * 16);
+    let black_col = extract_ambient_color(&black_rgba, 16, 16).unwrap();
+    assert!(black_col.r() > 0 || black_col.b() > 0);
+
+    // 3. Invalid / empty buffer returns None cleanly
+    assert!(extract_ambient_color(&[], 0, 0).is_none());
+    assert!(extract_ambient_color(&[0, 0, 0], 4, 4).is_none());
 }

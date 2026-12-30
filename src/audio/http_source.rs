@@ -24,6 +24,10 @@ pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 6;
 const MAX_SINGLE_FETCH_BYTES: usize = 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_RETRIES: usize = 3;
+/// Maximum number of stream URL / `visitorData` refreshes attempted on HTTP 403/410 per chunk.
+/// Allows escaping YouTube's ~25% GVS A/B experiment bucket (`0.25^4 < 0.4%`) in-place without
+/// interrupting playback.
+const MAX_URL_REFRESHES: usize = 3;
 
 /// Shared HTTP client for all [`HttpMediaSource`] instances so consecutive tracks reuse
 /// keep-alive TCP/TLS connections instead of paying a fresh handshake on every track switch.
@@ -307,10 +311,11 @@ impl HttpMediaSource {
         };
 
         let max_expected = (end - start + 1).min(self.chunk_size as u64) as usize;
-        let mut refreshed = false;
-        let mut last_err = String::from("HTTP fetch failed");
+        let mut refresh_count = 0usize;
+        let mut network_attempts = 0usize;
+        let mut last_err: String;
 
-        for attempt in 0..MAX_RETRIES {
+        loop {
             if self.cancel.is_cancelled() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -412,8 +417,8 @@ impl HttpMediaSource {
                 }
                 Err(FetchErr::ExpiredUrl(code)) => {
                     last_err = format!("Stream HTTP {code}");
-                    if !refreshed {
-                        refreshed = true;
+                    if refresh_count < MAX_URL_REFRESHES {
+                        refresh_count += 1;
                         if let Some(ref refresh_cb) = self.refresh_url {
                             let refreshed_stream = refresh_cb();
                             if self.cancel.is_cancelled() {
@@ -452,28 +457,32 @@ impl HttpMediaSource {
                     if (400..500).contains(&code) && code != 429 {
                         break;
                     }
+                    network_attempts += 1;
                 }
                 Err(FetchErr::Network(msg)) => {
                     last_err = msg;
+                    network_attempts += 1;
                 }
             }
 
-            if attempt + 1 < MAX_RETRIES {
-                let backoff_ms = 200u64 * (attempt as u64 + 1);
-                let cancel = Arc::clone(&self.cancel);
-                let cancelled = self.rt.block_on(async move {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.wait_cancelled() => true,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => false,
-                    }
-                });
-                if cancelled {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Audio stream cancelled",
-                    ));
+            if network_attempts >= MAX_RETRIES {
+                break;
+            }
+
+            let backoff_ms = 200u64 * (network_attempts as u64);
+            let cancel = Arc::clone(&self.cancel);
+            let cancelled = self.rt.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_cancelled() => true,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => false,
                 }
+            });
+            if cancelled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Audio stream cancelled",
+                ));
             }
         }
 

@@ -1,6 +1,6 @@
 [package]
 name = "miotune-windows"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "MioTune Windows Native — ultra-low-RAM pure Rust music player"
 authors = ["Aum"]

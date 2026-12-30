@@ -116,7 +116,8 @@ pub fn focus_main_window_hwnd(hwnd_raw: isize) {
     }
 }
 
-/// Enables Windows 10/11 immersive dark titlebar on the main native window.
+/// Enables Windows 10/11 immersive dark titlebar AND seamless `#030303` caption color on Windows 11
+/// (Windows 10 safely ignores `DWMWA_CAPTION_COLOR` without error).
 pub fn enable_dark_titlebar(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     {
@@ -125,7 +126,10 @@ pub fn enable_dark_titlebar(hwnd_raw: isize) {
         }
         use std::ffi::c_void;
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmSetWindowAttribute,
+        };
         #[allow(unsafe_code)]
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut c_void);
@@ -135,6 +139,22 @@ pub fn enable_dark_titlebar(hwnd_raw: isize) {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark).cast::<c_void>(),
                 std::mem::size_of::<i32>() as u32,
+            );
+            // COLORREF is 0x00BBGGRR: `#030303` blends the native Win11 caption bar seamlessly
+            // into MioTune's `#030303` top bar while keeping native snap/minimize/close controls.
+            let caption_color: u32 = 0x0003_0303;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&raw const caption_color).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_color: u32 = 0x001E_1E1E;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_color).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
             );
         }
     }

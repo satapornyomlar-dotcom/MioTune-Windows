@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod importer;
 pub mod innertube;
+pub mod lyrics;
 pub mod piped;
 pub mod queue;
 pub mod spotify;
@@ -209,6 +210,8 @@ pub struct AudioStreamInfo {
     pub user_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_data: Option<String>,
 }
 
 /// Full stream resolution response including related tracks for autoplay.
@@ -255,6 +258,21 @@ pub struct CompositeProvider {
 }
 
 impl CompositeProvider {
+    /// Rotates InnerTube's `visitorData` (CAS/single-flight against `failed_visitor_data`)
+    /// and resolves a fresh audio stream after a CDN HTTP 403/410 failure.
+    pub async fn refresh_audio_stream_after_403(
+        &self,
+        video_id: &str,
+        quality: BitrateQuality,
+        failed_visitor_data: Option<&str>,
+    ) -> Result<StreamSelection, CoreError> {
+        let _ = self
+            .innertube
+            .rotate_visitor_data_if_matches(failed_visitor_data)
+            .await;
+        self.get_audio_stream(video_id, quality).await
+    }
+
     /// Rich search using InnerTube with automatic fallback to Piped song search.
     pub async fn search_rich_with_fallback(
         &self,

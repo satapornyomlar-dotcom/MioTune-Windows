@@ -399,5 +399,6 @@ pub fn select_best_audio_stream(
         quality_label,
         user_agent: None,
         content_length: None,
+        visitor_data: None,
     })
 }

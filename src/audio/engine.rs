@@ -636,6 +636,9 @@ struct ActiveTrack {
     track: Track,
     quality: BitrateQuality,
     recovery_attempt: u8,
+    /// Tracks the latest InnerTube `visitorData` token associated with this stream so
+    /// 403 recovery performs CAS rotation against the exact token that failed.
+    visitor_data: Arc<Mutex<Option<String>>>,
     decoder: AudioDecoderSession,
     resampler: StreamingResampler,
     decoded_stereo: Vec<f32>,
@@ -846,6 +849,7 @@ impl WorkerContext {
                         let failed_gen = tr.generation;
                         let failed_track = tr.track.clone();
                         let failed_quality = tr.quality;
+                        let failed_vd = tr.visitor_data.lock().ok().and_then(|g| g.clone());
                         let next_attempt = tr.recovery_attempt.saturating_add(1);
                         tr.desired_playing = false;
                         self.control.is_playing.store(false, Ordering::Release);
@@ -857,6 +861,7 @@ impl WorkerContext {
                                     failed_gen,
                                     failed_track,
                                     failed_quality,
+                                    failed_vd,
                                     resume_pos,
                                     was_playing,
                                     next_attempt,
@@ -1051,6 +1056,7 @@ impl WorkerContext {
                     track: track_val,
                     quality,
                     recovery_attempt: 0,
+                    visitor_data: Arc::new(Mutex::new(None)),
                     decoder,
                     resampler,
                     decoded_stereo: Vec::with_capacity(4096),
@@ -1101,30 +1107,37 @@ impl WorkerContext {
                         *output = Some(new_out);
                     }
 
-                // Build cancellable URL refresh callback for long tracks if YouTube URL expires (403/410)
+                // Build cancellable URL refresh callback for mid-stream HTTP 403/410 recovery.
+                // Performs CAS `visitorData` rotation so YouTube GVS A/B experiment blocks (~1:05)
+                // heal seamlessly inside the 2s WASAPI ring buffer without audible interruption.
                 let refresh_rt = self.rt.clone();
                 let refresh_provider = Arc::clone(&self.provider);
                 let refresh_cancel = Arc::clone(&cancel);
                 let refresh_video_id = selection.track.id.clone();
-                let refresh_quality = self
-                    .meta
-                    .lock()
-                    .map(|m| m.bitrate)
-                    .unwrap_or(BitrateQuality::Normal);
+                let refresh_quality = quality;
+                let active_vd = Arc::new(Mutex::new(selection.stream.visitor_data.clone()));
+                let refresh_vd_slot = Arc::clone(&active_vd);
                 let refresh_fn: UrlRefreshFn = Arc::new(move || {
-                    refresh_rt.block_on(async {
+                    let failed_vd = refresh_vd_slot.lock().ok().and_then(|g| g.clone());
+                    let refreshed = refresh_rt.block_on(async {
                         tokio::select! {
                             biased;
                             _ = refresh_cancel.wait_cancelled() => None,
-                            res = refresh_provider.get_audio_stream(&refresh_video_id, refresh_quality) => {
-                                res.ok().map(|sel| RefreshedStream {
-                                    url: sel.stream.url,
-                                    user_agent: sel.stream.user_agent,
-                                    mime_type: sel.stream.mime_type,
-                                    content_length: sel.stream.content_length,
-                                })
-                            }
+                            res = refresh_provider.refresh_audio_stream_after_403(
+                                &refresh_video_id,
+                                refresh_quality,
+                                failed_vd.as_deref(),
+                            ) => res.ok()
                         }
+                    })?;
+                    if let Ok(mut g) = refresh_vd_slot.lock() {
+                        *g = refreshed.stream.visitor_data.clone();
+                    }
+                    Some(RefreshedStream {
+                        url: refreshed.stream.url,
+                        user_agent: refreshed.stream.user_agent,
+                        mime_type: refreshed.stream.mime_type,
+                        content_length: refreshed.stream.content_length,
                     })
                 });
 
@@ -1247,6 +1260,7 @@ impl WorkerContext {
                         selection.stream.url.clone(),
                         selection.stream.mime_type.clone(),
                         selection.stream.user_agent.clone(),
+                        selection.stream.visitor_data.clone(),
                         selection.stream.content_length,
                         duration_secs.round() as i64,
                     );
@@ -1281,6 +1295,7 @@ impl WorkerContext {
                     track: track_val,
                     quality,
                     recovery_attempt,
+                    visitor_data: active_vd,
                     decoder,
                     resampler,
                     decoded_stereo: Vec::with_capacity(4096),
@@ -1423,6 +1438,7 @@ impl WorkerContext {
                 // during seek, transparently re-open a fresh stream and seek to `target_secs`!
                 let failed_track = tr.track.clone();
                 let failed_quality = tr.quality;
+                let failed_vd = tr.visitor_data.lock().ok().and_then(|g| g.clone());
                 let next_attempt = tr.recovery_attempt.saturating_add(1);
                 if next_attempt <= MAX_STREAM_RECOVERIES {
                     *active = None;
@@ -1430,6 +1446,7 @@ impl WorkerContext {
                         generation,
                         failed_track,
                         failed_quality,
+                        failed_vd,
                         target_secs,
                         was_playing,
                         next_attempt,
@@ -1441,13 +1458,15 @@ impl WorkerContext {
         }
     }
 
-    /// Re-resolves a fresh YouTube audio stream URL and re-opens the decoder at `resume_pos`,
-    /// recovering seamlessly from mid-stream HTTP 403 expiration or Symphonia `isomp4` atom errors.
+    /// Re-resolves a fresh YouTube audio stream URL (rotating `visitorData` via CAS) and re-opens
+    /// the decoder at `resume_pos`, recovering seamlessly from mid-stream HTTP 403 or `isomp4` errors.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_stream_recovery(
         &self,
         generation: u64,
         track: Track,
         quality: BitrateQuality,
+        failed_visitor_data: Option<String>,
         resume_pos: f64,
         auto_play: bool,
         recovery_attempt: u8,
@@ -1474,7 +1493,11 @@ impl WorkerContext {
             let resolved = tokio::select! {
                 biased;
                 _ = cancel.wait_cancelled() => return,
-                res = provider.get_audio_stream(&video_id, quality) => res,
+                res = provider.refresh_audio_stream_after_403(
+                    &video_id,
+                    quality,
+                    failed_visitor_data.as_deref(),
+                ) => res,
             };
 
             if generation_ref.load(Ordering::Acquire) != generation || cancel.is_cancelled() {

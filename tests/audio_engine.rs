@@ -833,3 +833,160 @@ fn ogg_crc32(data: &[u8]) -> u32 {
     }
     crc
 }
+
+#[test]
+fn http_media_source_escapes_repeated_403_via_multi_refresh() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload_srv = Arc::new(payload.clone());
+
+    let addr = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&payload_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let range = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+                    let total = data.len();
+                    let (start, end) = range
+                        .and_then(|h| h.strip_prefix("bytes=").map(str::to_string))
+                        .and_then(|r| r.split_once('-').map(|(s, e)| (s.to_string(), e.to_string())))
+                        .map(|(s, e)| {
+                            (
+                                s.parse::<usize>().unwrap_or(0),
+                                e.parse::<usize>().unwrap_or(total - 1).min(total - 1),
+                            )
+                        })
+                        .unwrap_or((0, total - 1));
+
+                    // /poison1 and /poison2 mimic YouTube fexp=52227522: chunk 0 OK, later chunks 403
+                    if matches!(path, "/poison1" | "/poison2") && start > 0 {
+                        let hdr = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+        addr
+    });
+
+    let payload_len = payload.len() as u64;
+    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refresh_calls_cb = Arc::clone(&refresh_calls);
+    let mut src = HttpMediaSource::open_with_limits(
+        rt.handle().clone(),
+        format!("http://{addr}/poison1"),
+        None,
+        Some("audio/mp4; codecs=\"mp4a.40.2\""),
+        Some(payload_len),
+        StreamCancel::new(),
+        Some(Arc::new(move || {
+            let n = refresh_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next_path = if n == 0 { "/poison2" } else { "/clean" };
+            Some(RefreshedStream {
+                url: format!("http://{addr}{next_path}"),
+                user_agent: None,
+                mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
+                content_length: Some(payload_len),
+            })
+        })),
+        16 * 1024,
+        4,
+    )
+    .unwrap();
+
+    // Seek to chunk 2 (past byte 0): /poison1 -> 403 -> refresh #1 (/poison2) -> 403 -> refresh #2 (/clean) -> 206!
+    src.seek(SeekFrom::Start(32 * 1024)).unwrap();
+    let mut out = vec![0u8; 4096];
+    src.read_exact(&mut out).unwrap();
+    assert_eq!(&out[..], &payload[32 * 1024..32 * 1024 + 4096]);
+    assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn innertube_visitor_data_cas_rotation_is_single_flight_and_non_clobbering() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let client = Arc::new(miotune_windows::core::innertube::InnerTubeClient::default());
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Seed initial poisoned visitorData
+        let seeded = client
+            .rotate_visitor_data_with(None, || async { Some("vd_poison_1".to_string()) })
+            .await;
+        assert_eq!(seeded.as_deref(), Some("vd_poison_1"));
+
+        // Fire 5 concurrent 403 handlers all reporting `vd_poison_1`:
+        // CAS + single-flight must fetch a fresh token ONCE and hand `vd_clean_2` to all 5!
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = Arc::clone(&client);
+            let f = Arc::clone(&fetches);
+            handles.push(tokio::spawn(async move {
+                c.rotate_visitor_data_with(Some("vd_poison_1"), move || async move {
+                    f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some("vd_clean_2".to_string())
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap().as_deref(), Some("vd_clean_2"));
+        }
+        assert_eq!(
+            fetches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent 403 handlers must not stampede or clobber a freshly rotated token"
+        );
+
+        // A late stale caller still reporting `vd_poison_1` must reuse `vd_clean_2` without rotating
+        let late = client
+            .rotate_visitor_data_with(Some("vd_poison_1"), || async {
+                panic!("stale failed_vd must NOT trigger another rotation");
+            })
+            .await;
+        assert_eq!(late.as_deref(), Some("vd_clean_2"));
+        assert_eq!(client.current_visitor_data().await.as_deref(), Some("vd_clean_2"));
+    });
+}
